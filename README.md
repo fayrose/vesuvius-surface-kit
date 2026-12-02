@@ -8,9 +8,9 @@
 
 Two thousand years after Mount Vesuvius buried the Herculaneum library, the carbonized papyrus scrolls are too fragile to open physically—we read them virtually from 3D X-ray CT scans. Today, two geometric failures hide huge amounts of text: **(1) tightly crushed papyrus layers glue together** so 3D tracers fracture or jump across sheets, and **(2) existing unwrapped meshes drift off the papyrus into empty air gaps**. `vesuvius-surface-kit` fixes both problems with fast, drop-in MIT tools.
 
-![Blind 3D Unrolling Through Crushed Papyrus to Readable Ancient Greek](docs/images/hero_1b_unrolled_greek_pages.png)
+![Two Complementary Surface Fixes: 3D Sheet Separation and Air-Gap Surface Snap](docs/images/hero_3_end_to_end_stacking.png)
 
-> All benchmarks and visuals use strictly **public, non-embargoed scrolls** (`Scroll 1 / PHercParis4`, `PHerc0211`, `PHerc0846A`, `PHerc1447`, and public `ATLAS-15k` cubes), zero synthetic drift, identical defaults across scrolls, and the frozen external **`Reader V4`** ink detector (`DomRusso2/reader-v4`).
+> **How both steps work together:** **Step 1 (3D Sheet Separation)** traces intact pages directly from raw 3D CT where crushed wraps glue together; **Step 2 (Air-Gap Surface Snap)** runs either right on top of freshly unrolled pages to clear residual drift (`0.40% → 0.00%` void, `0.00%` sheet-jump) or on existing community `.tifxyz` meshes to restore hidden Greek ink (`111×–408×` less air-gap void). All benchmarks and visuals use strictly **public, non-embargoed scrolls** (`Scroll 1 / PHercParis4`, `PHerc0211`, `PHerc0846A`, `PHerc1447`, and public `ATLAS-15k` cubes), zero synthetic drift, identical defaults across scrolls, and the frozen external **`Reader V4`** ink detector (`DomRusso2/reader-v4`).
 
 ---
 
@@ -19,7 +19,7 @@ Two thousand years after Mount Vesuvius buried the Herculaneum library, the carb
 | Tool | Problem It Solves | Key Result | CLI Command |
 |---|---|---|---|
 | **1. 3D Sheet Separation & Unrolling** (`layer_separator_3d` + `sheet_unroller`) | Crushed papyrus wraps touch and fuse into unreadable tangles during 3D tracing | **13.6× fewer glued-sheet errors** (`~0.23 s`/cube CPU); **8×–53× more Greek ink** unrolled blindly | `vesuvius-separate-layers`, `vesuvius-unroll-sheets` |
-| **2. Air-Gap Surface Snap** (`fix_airgaps`) | Unwrapped `.tifxyz` surfaces drift off the papyrus into dark air gaps, hiding ink | **24×–407× less air-gap void** across 3 scrolls (`99.6–99.8%` same-sheet); restores missing Greek letters | `vesuvius-fix-airgaps` |
+| **2. Air-Gap Surface Snap** (`fix_airgaps`) | Unwrapped `.tifxyz` surfaces drift off the papyrus into dark air gaps, hiding ink | **24×–408× less air-gap void** across 3 scrolls (`99.2–99.8%` same-sheet); restores missing Greek letters | `vesuvius-fix-airgaps` |
 | **3. Ink Change Maps & Hotspots** (`ink_diff`) | Hard to tell if a surface or model change revealed real letters or just muddy noise | Pure-CPU signed Red/Green diff maps + physical-micron hotspot ranking (`<0.5 s`) | `vesuvius-ink-diff` |
 
 *License boundary:* All code in this repository is **MIT**. The optional pretrained `Atlas-Aff18` 3D affinity weights (fine-tuned from `Qualzz20/atlas-mini-h` on `Qualzz20/ATLAS-15k`) inherit **CC BY-NC 4.0** and are hosted separately on Hugging Face; the C++17 3D solver itself is model-agnostic.
@@ -55,6 +55,8 @@ export ATLAS_MINI_H_DIR="$(pwd)/atlas-mini-h"
   - **Strictly unseen scroll `PHerc0211`:** **13/14 wraps improved** (up to `49% → 97%` full intact page, `0` hairpins).
 
 ![Separating Crushed Papyrus Layers in 3D X-Ray Scans](docs/images/hero_1_layer_separation.png)
+
+![Blind 3D Unrolling Through Crushed Papyrus to Readable Ancient Greek](docs/images/hero_1b_unrolled_greek_pages.png)
 
 ### Usage (CLI & Python)
 
@@ -145,7 +147,7 @@ exported = export_labels_to_tifxyz(labels_i32, "./tifxyz_sheets", config=UnrollC
 
 - **The problem:** Existing community `.tifxyz` meshes frequently drift 4–12 voxels off the papyrus into adjacent dark air voids, blurring CT fibers and hiding ink whenever drift exceeds an ink detector's 3D slab depth.
 - **Our fix:** `vesuvius-fix-airgaps` audits any `.tifxyz` mesh (fast `<0.5 s` CPU scale check + 2D FFT fiber-tilt detector) and non-destructively snaps off-sheet air-gap pockets back onto the **same** papyrus sheet using a non-valley corridor guard (never jumping across an air valley to a neighbor wrap, and never overwriting inputs in place).
-- **Headline results:** Cuts CT air-gap voids **24×–407×** across 3 unmodified public scrolls (`99.6–99.8%` same-sheet fidelity) — restoring the missing left arm of **`Μ`** and right-hand **`Π`** on `PHerc0211` (`111×` less void) in `~15–30 s` on a single consumer GPU.
+- **Headline results:** Cuts CT air-gap voids **24×–408×** across 3 unmodified public scrolls (`99.2–99.8%` same-sheet fidelity) — restoring the missing left arm of **`Μ`** and right-hand **`Π`** on `PHerc0211` (`111×` less void) and healing upright Ancient Greek **`...Ρ Ε Ι Ν`** (`142×` less void, `5.4×` deep-gap gain/loss) and **`Π` / `Δ`** (`408×` less void, `10.8×` gain/loss) on `Scroll 1` in `~15–30 s` on a single consumer GPU.
 
 ![Automatic Air-Gap Repair Across Unwrapped Public Scrolls](docs/images/hero_2_fix_airgaps.png)
 
@@ -176,26 +178,19 @@ dz_final, hv_span = g3_hv_corridor_refine(ct_stack, dz_atlas, dz_lo, dz_hi, conf
 | Public Community Scroll Patch | Air Gaps (`band < 0.20`) ↓ | Mean Band ↑ | On-Sheet Valley Cross ↓* | Downstream `Reader V4` (`±8 vx` slab) Note |
 |---|---:|---:|---:|---|
 | **`PHerc0211-hx5` Wide Patch** (`3.2×3.2 cm`, `10.3 cm²`, `--max-off 12`) | `34.6% -> 0.3%` (**111× less**, `3.4 cm²` repaired) | `0.42 -> 0.74` | `0.18%` | Deep `~8–12 vx` vertical tear; zoomed `1.06 cm` box (`28.3% -> 0.5%`): in-gap ink `0.77 -> 0.80` (`Μ` arm completed + missing `Π` revealed) |
-| **`Scroll 1 / PHercParis4` Wide Patch** (`3.2×3.2 cm`, `10.2 cm²`, `--max-off 5`) | `40.1% -> 1.07%` (**37× less**, `4.0 cm²` repaired) | `0.36 -> 0.67` | `0.20%` | Shallow `≤5 vx` drift already inside `±8 vx` slab: non-destructive on multi-line `Ν Ε Κ` column (`causality 1.48×`) |
+| **`Scroll 1 / PHercParis4` (`s5753` Region A)** (`3.0×3.0 cm` / `1.04 cm` zoom, `--max-off 12`) | `61.1% -> 0.43%` (**142× less** zoom; `59.5% -> 2.5%` wide, `5.1 cm²`) | `0.25 -> 0.77` | `0.30%` | Deep `~10 vx` air-gap canyon: upright `...Ρ Ε Ι Ν` & upper apex healed (`5.4×` more deep-gap ink gain than loss, `V4 0.936 -> 0.942`) |
+| **`Scroll 1 / PHercParis4` (`s5753` Region B)** (`2.7×2.7 cm` / `1.03 cm` zoom, `--max-off 12`) | `65.3% -> 0.16%` (**408× less** zoom; `59.5% -> 0.63%` **`94×`** wide, `3.9 cm²`) | `0.21 -> 0.69` | `0.57%` | Deep `~10 vx` air-gap canyon: broken `Π` top bar & diagonal leg completed (`10.8×` more ink gain than loss overall, `7.4×` in deep gaps) |
 | **`PHerc0846A-hx5` Intact Patch** (`1.06×1.06 cm`, `--max-off 12`) | `40.7% -> 0.1%` (**407× less**, at hole floor) | `0.36 -> 0.70` | `0.36%` | `0.77 -> 0.77` (in-gap ink `0.71 -> 0.73`) |
 | **`PHerc0846A-hx5` `Patch 0`** (`1.06×1.06 cm`, `--max-off 14`) | `55.7% -> 1.3%` (**43× less**) | `0.25 -> 0.63` | `0.82%` | `0.52 -> 0.59` (in-gap `0.49 -> 0.57`) |
 | **`PHerc0846A-hx5` `Patch 1`** (`1.05×1.06 cm`, `--max-off 9`) | `47.7% -> 2.0%` (**24× less**) | `0.32 -> 0.70` | `0.29%` | `0.70 -> 0.67` (neutral/slightly lower on degraded fragment) |
 
-*\*On-sheet valley-crossing % scores pixels starting on-sheet (`b_stack[mid] >= valley_thr`). Rule of thumb for `--max-off`: keep at or below half the local wrap spacing (`--max-off 4..5` in tight multi-wrap cores like Scroll 1; default `--max-off 8` or `12..14` in wide single-sided air pockets).*
+*\*On-sheet valley-crossing % scores pixels starting on-sheet (`b_stack[mid] >= valley_thr`). Rule of thumb for `--max-off`: keep at or below half the local wrap spacing (`--max-off 4..5` in tight multi-wrap cores; default `--max-off 8` or `12..14` in deep single-sided air-gap canyons).*
 
 </details>
 
 ---
 
-## 3. How Both Steps Stack End-to-End
-
-Step 1 (**3D Sheet Separation**) traces intact pages directly from raw 3D CT where crushed wraps glue together; Step 2 (**Air-Gap Surface Snap**) runs either right on top of freshly unrolled pages to clear residual dark drift bands (**`0.40% → 0.00%` void, `0.00%` sheet-jump** across 6 tested blind sheets) or on existing community `.tifxyz` meshes to restore missing Greek ink (**`111×` less airgap**).
-
-![Two Complementary Surface Fixes: 3D Sheet Separation and Air-Gap Surface Snap](docs/images/hero_3_end_to_end_stacking.png)
-
----
-
-## 4. Before/After Ink Change Maps & Hotspot Finder (`vesuvius-ink-diff`)
+## 3. Before/After Ink Change Maps & Hotspot Finder (`vesuvius-ink-diff`)
 
 A pure-CPU utility (zero GPU required, `<0.5 s`) for evaluating any surface repair, unrolling method, or ink detector change:
 - **Red/Green Ink Change Maps:** Instantly see where ink appeared (**green**) vs. where false-positive noise cleared (**red**).

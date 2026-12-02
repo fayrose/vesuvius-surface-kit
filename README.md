@@ -47,7 +47,7 @@ export ATLAS_MINI_H_DIR="$(pwd)/atlas-mini-h"
 
 ## 1. 3D Sheet Separation & Isometric Unrolling (`layer_separator_3d` + `sheet_unroller`)
 
-- **The problem:** Standard 3D connected-components (`AtlasMiniH` CC) merge touching wraps wherever a single-voxel pinch connects two crushed layers, collapsing whole pages into thin blank ribbons or hairpin loops.
+- **The problem:** Standard 3D connected-components on Qual's open-source `AtlasMiniH` only checks whether a voxel is papyrus. Whenever two crushed wraps touch by even a single voxel, it glues them into one mega-blob—swallowing 90%+ of a wrap into its neighbor (leaving thin 5–7% ribbons surrounded by lost black regions) or looping into blurred hairpins right over the text.
 - **Our fix:** `Atlas-Aff18` (`66M` params, same `~2–3 GB` VRAM footprint as `AtlasMiniH`) adds 15 multi-scale 3D repulsive affinities (`2–8` voxels across XY, diagonals, and Z) that push adjacent wraps apart. Our zero-dependency C++17 3D Mutex Watershed solver (`csrc/layer_separator_3d.cpp`) separates each `128³` cube in **`~0.23 s` on CPU**, and `sheet_unroller` exports 1:1 isometric `.tifxyz` pages with zero rubber-band warping.
 - **Headline results:**
   - **Public `ATLAS-15k` (`N=110` strictly unseen cubes):** Sheet accuracy **ARI `0.876 → 0.967`**, total error **VOI `0.226 → 0.087` (2.60× lower)**, glued-sheet merges **`0.207 → 0.015` (13.6× fewer)**.

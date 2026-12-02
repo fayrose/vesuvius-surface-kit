@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+csrc/liblayer_separator_3d.so
+csrc/liblayer_separator_3d.dylib
+csrc/liblayer_separator_3d.dll
+csrc/*.o

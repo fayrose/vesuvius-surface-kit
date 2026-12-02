@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-tests-and-cpp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install package (CPU PyTorch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]"
+      - name: Build and unit-test zero-dep C++17 layer_separator_3d
+        run: bash csrc/build_layer_separator_3d.sh --test
+      - name: Run pure-CPU pytest suite (including layer_separator_3d Python bindings)
+        run: pytest -v -W error::RuntimeWarning
+      - name: Run CLI self-tests (zero RuntimeWarnings)
+        run: |
+          python -W error::RuntimeWarning -m vesuvius_surface_toolkit.layer_separator_3d --self-test
+          python -W error::RuntimeWarning -m vesuvius_surface_toolkit.sheet_unroller --self-test
+          python -W error::RuntimeWarning -m vesuvius_surface_toolkit.auto_enhance --self-test
+          python -W error::RuntimeWarning -m vesuvius_surface_toolkit.ink_diff --self-test
+          python -W error::RuntimeWarning -m vesuvius_surface_toolkit.benchmarks.bench_external_tifxyz --self-test

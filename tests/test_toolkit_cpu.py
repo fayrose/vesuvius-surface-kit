@@ -1,0 +1,567 @@
+"""Pure-CPU pytest suite covering all tools in vesuvius-surface-kit (MIT):
+  1. `layer_separator_3d`: Atlas-Aff18 + C++17 Full-3D Mutex Watershed + Normal-Bundle GASP
+  2. `fix_airgaps`: same-sheet non-valley corridor air-gap detection & off-sheet pocket repair
+  3. `ink_diff`: `vesuvius-ink-diff` signed Red/Green change maps & unveiled-ink hotspot ranking
+"""
+from __future__ import annotations
+
+import math
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from vesuvius_surface_toolkit import (
+    ATLAS_AFF18_EXTRA_REP_SPECS,
+    CorridorConfig,
+    InkDiffConfig,
+    LayerSeparatorConfig,
+    ScanGeometry,
+    annotate_hotspots_rgb,
+    check_pr2686_scale_guard,
+    compute_non_valley_corridor,
+    compute_valley_crossing_pct,
+    detect_fiber_tilt_deg,
+    ensure_uint8_ct_scale,
+    find_unveiled_ink_hotspots,
+    g3_hv_corridor_refine,
+    load_ink_map,
+    render_ink_diff_rgb,
+    solve_gasp_average_linkage,
+)
+from vesuvius_surface_toolkit.benchmarks.bench_external_tifxyz import (
+    blend_unsigned_normals_tile,
+    verify_formal_manifold_grid,
+)
+from vesuvius_surface_toolkit.models.atlas_plus import AFF_OFFSETS, compute_affinity_loss
+
+
+def test_fix_airgaps_uint8_guard_and_fft_tilt() -> None:
+    bad = torch.rand(1, 8, 8, 8, dtype=torch.float32)
+    with pytest.raises(ValueError, match="Detected \\[0..1\\]"):
+        ensure_uint8_ct_scale(bad)
+    good = torch.randint(10, 240, (1, 8, 8, 8), dtype=torch.uint8)
+    assert ensure_uint8_ct_scale(good) is good
+
+    H, W = 256, 256
+    yy, xx = np.indices((H, W), dtype=np.float32)
+    rad = math.radians(24.0)
+    img = 120.0 + 40.0 * np.sin(2.0 * np.pi * (-xx * math.sin(rad) + yy * math.cos(rad)) / 7.5)
+    est = detect_fiber_tilt_deg(img, max_deg=90.0)
+    assert abs(est - 24.0) <= 2.5
+
+
+def test_fix_airgaps_adaptive_pocket_snap_and_papyrus_core_guard() -> None:
+    """Verify off-sheet pocket snap recovers drifted sheet cleanly and papyrus-core guard blocks air-skirt pull."""
+    D, H, W = 17, 128, 128
+    max_off = 8
+    z = np.arange(-max_off, max_off + 1, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((H, W), dtype=np.float32)
+
+    # Sheet center sits at dz=+3.5 inside a localized 24px pocket (air void at dz=0!) and dz=0 outside
+    pocket = np.hypot(yy - 64.0, xx - 64.0) <= 24.0
+    center = np.where(pocket, 3.5, 0.0).astype(np.float32)
+    b_stack = np.exp(-0.5 * ((z - center[None]) / 1.35) ** 2).astype(np.float32)
+    # Add adjacent wrap across an air valley at center - 7.5 (must NEVER be crossed!)
+    b_stack = np.maximum(b_stack, 0.90 * np.exp(-0.5 * ((z - (center[None] - 7.5)) / 1.1) ** 2)).astype(np.float32)
+
+    cfg = CorridorConfig(max_off=max_off, valley_thr=0.20, voxel_um=9.362)
+    dz_a, dz_lo, dz_hi = compute_non_valley_corridor(b_stack, config=cfg)
+
+    assert np.isfinite(dz_a).all()
+    assert (dz_lo <= dz_a + 1e-5).all() and (dz_a <= dz_hi + 1e-5).all()
+    # Inside pocket center, adaptive 32 um snap must land cleanly near +3.5 (not blurred down to 0 or air rim!)
+    assert abs(float(dz_a[64, 64]) - 3.5) < 0.45, f"Pocket snap failed: dz={float(dz_a[64, 64]):.2f}"
+    # Papyrus-core guard must keep dz_lo inside bright sheet core (b >= 0.45 * peak), NOT air rim (b ~ 0.20)
+    k_lo = int(np.clip(round(float(dz_lo[64, 64]) + max_off), 0, D - 1))
+    assert float(b_stack[k_lo, 64, 64]) >= 0.40, f"Papyrus-core guard failed: b(dz_lo)={float(b_stack[k_lo, 64, 64]):.3f}"
+
+    # Verify g3_hv_corridor_refine stays strictly inside [dz_lo, dz_hi] with 0% valley crossing
+    vol_stack = np.clip(30.0 + 180.0 * b_stack, 0, 255).astype(np.uint8)
+    dz_f, hv_span = g3_hv_corridor_refine(vol_stack, dz_a, dz_lo, dz_hi, config=cfg)
+    assert np.isfinite(dz_f).all() and hv_span > 0.0
+    assert (dz_f >= dz_lo - 1e-4).all() and (dz_f <= dz_hi + 1e-4).all()
+    vc = compute_valley_crossing_pct(b_stack, dz_f, np.ones((H, W), dtype=bool), max_off=max_off)
+    assert vc == 0.0
+
+
+def test_layer_separator_gasp_normal_blend_manifold_and_aff_loss(tmp_path) -> None:
+    signed = [(0, 1, 4.0, 0.0, 5.0), (2, 3, 4.0, 0.0, 5.0), (1, 2, 0.2, 0.6, 5.0)]
+    roots, n_m, _ = solve_gasp_average_linkage(4, [], signed)
+    assert roots[0] == roots[1] and roots[2] == roots[3] and roots[0] != roots[2] and n_m == 2
+
+    n1 = np.zeros((3, 4, 4, 4), dtype=np.float32)
+    n1[0], n1[1] = 0.6, 0.8
+    w = np.ones((4, 4, 4), dtype=np.float32)
+    blended = blend_unsigned_normals_tile(n1 * w[None], w, -n1, w) / (2.0 * w[None])
+    assert abs(float(np.sqrt((blended**2).sum(axis=0)).mean()) - 1.0) < 1e-5
+
+    yy, xx = np.indices((12, 12), dtype=np.float32)
+    mf = verify_formal_manifold_grid(xx * 2.0, yy * 4.0, np.full_like(xx, 40.0), save_tifxyz_dir=tmp_path / "mf_test")
+    assert mf["euler_chi"] == 1 and mf["manifold_n_cc"] == 1 and mf["n_degen_tris"] == 0 and mf["vc3d_roundtrip_ok"]
+    assert check_pr2686_scale_guard(tmp_path / "mf_test")["pr2686_pass"] is True
+
+    aff_log = torch.randn(1, 18, 12, 12, 12, requires_grad=True)
+    nid = torch.zeros(1, 12, 12, 12, dtype=torch.int32)
+    nid[:, :, 6:, :] = 1
+    loss = compute_affinity_loss(aff_log, nid, neg_weight=4.5)
+    loss.backward()
+    assert torch.isfinite(loss) and aff_log.grad is not None
+
+    # Verify small-dim affinity loss stability and exact channel-to-offset alignment for all 9 extra 3D edges
+    tiny_loss = compute_affinity_loss(torch.randn(1, 18, 6, 6, 6), torch.zeros(1, 6, 6, 6, dtype=torch.int32))
+    assert torch.isfinite(tiny_loss)
+    assert len(ATLAS_AFF18_EXTRA_REP_SPECS) == 9
+    for ch_idx, dz, dy, dx in ATLAS_AFF18_EXTRA_REP_SPECS:
+        assert AFF_OFFSETS[ch_idx] == (dz, dy, dx), f"Channel {ch_idx} offset mismatch: {AFF_OFFSETS[ch_idx]} vs {(dz, dy, dx)}"
+
+
+def test_di_configs_and_physical_um_scaling() -> None:
+    """Verify typed DI configs (ScanGeometry, CorridorConfig, LayerSeparatorConfig) and validation guards."""
+    geom_4um = ScanGeometry(voxel_um=4.0)
+    assert geom_4um.um_to_vx(40.0) == pytest.approx(10.0)
+    assert geom_4um.vx_to_um(10.0) == pytest.approx(40.0)
+    with pytest.raises(ValueError):
+        ScanGeometry(voxel_um=0.0)
+    with pytest.raises(ValueError):
+        ScanGeometry(voxel_um=float("nan"))
+
+    # CorridorConfig physical scaling at 4 um
+    D, H, W = 17, 64, 64
+    z = np.arange(-8, 9, dtype=np.float32)[:, None, None]
+    b_stack = np.broadcast_to(np.exp(-0.5 * ((z - 3.0) / 1.4) ** 2), (D, H, W)).astype(np.float32).copy()
+    cfg_m1 = CorridorConfig(max_off=8, valley_thr=0.20, voxel_um=4.0)
+    dz_a, dz_lo, dz_hi = compute_non_valley_corridor(b_stack, config=cfg_m1)
+    assert np.isfinite(dz_a).all() and abs(float(np.median(dz_a)) - 3.0) < 0.25
+    assert (dz_lo <= dz_a + 1e-5).all() and (dz_a <= dz_hi + 1e-5).all()
+
+    # LayerSeparatorConfig defaults (validation-locked rb=-2, Full-3D long-range enabled) & guards
+    cfg_sep = LayerSeparatorConfig()
+    assert cfg_sep.rep_boost == -2 and cfg_sep.use_full_3d_long_range is True and cfg_sep.off_div_thr == 0.0
+    with pytest.raises(ValueError):
+        LayerSeparatorConfig(rep_boost=300)
+    with pytest.raises(ValueError):
+        LayerSeparatorConfig(off_div_thr=-1.0)
+    with pytest.raises(ValueError):
+        LayerSeparatorConfig(band_thr=256)
+
+
+def test_fix_airgaps_thin_sheet_corridor_distant_corner_and_config_parity() -> None:
+    """Regression tests for thin 20 um sheets, strictly-local pocket mask, default parity, and ndarray scale guard."""
+    # 1. ensure_uint8_ct_scale supports numpy.ndarray as well as torch.Tensor
+    good_np = np.full((4, 4, 4), 120, dtype=np.uint8)
+    assert ensure_uint8_ct_scale(good_np) is good_np
+    with pytest.raises(ValueError, match="Detected \\[0..1\\]"):
+        ensure_uint8_ct_scale(np.full((4, 4, 4), 0.5, dtype=np.float32))
+
+    # 2. Default CorridorConfig() matches bare compute_non_valley_corridor(...) bit-for-bit
+    D, H, W = 17, 64, 64
+    z = np.arange(-8, 9, dtype=np.float32)[:, None, None]
+    b_thin = np.broadcast_to(np.exp(-0.5 * ((z - 0.0) / 0.75) ** 2), (D, H, W)).astype(np.float32).copy()
+    dz_a0, lo0, hi0 = compute_non_valley_corridor(b_thin)
+    dz_a1, lo1, hi1 = compute_non_valley_corridor(b_thin, config=CorridorConfig())
+    assert np.array_equal(dz_a0, dz_a1) and np.array_equal(lo0, lo1) and np.array_equal(hi0, hi1)
+
+    # 3. Thin 20 um sheet (sigma=0.75 vx) retains a non-zero corridor width (>= 0.5 vx)
+    assert float(np.median(hi0 - lo0)) >= 0.5
+
+    # 4. Distant corner off-sheet pixel (< valley_thr) must NOT alter faint on-sheet interior dz_atlas
+    b_faint = np.broadcast_to(0.42 * np.exp(-0.5 * ((z - 1.5) / 1.5) ** 2), (D, H, W)).astype(np.float32).copy()
+    dz_clean, _, _ = compute_non_valley_corridor(b_faint, max_off=8, voxel_um=9.362)
+    b_corner = b_faint.copy()
+    b_corner[:, 0, 0] = 0.0
+    dz_corner, _, _ = compute_non_valley_corridor(b_corner, max_off=8, voxel_um=9.362)
+    assert np.allclose(dz_clean[32:, 32:], dz_corner[32:, 32:], atol=1e-5)
+
+
+def test_layer_separator_3d_full3d_z_separation_when_compiled() -> None:
+    """Exercise Python->C++ load_layer_separator_3d + separate_layers_3d when built (Linux/macOS/Windows CI)."""
+    from vesuvius_surface_toolkit.layer_separator_3d import load_layer_separator_3d, separate_layers_3d
+
+    csrc = Path(__file__).resolve().parents[1] / "csrc"
+    so_path = next(
+        (p for p in (csrc / "liblayer_separator_3d.so", csrc / "liblayer_separator_3d.dylib", csrc / "liblayer_separator_3d.dll") if p.is_file()),
+        None,
+    )
+    if so_path is None:
+        if os.environ.get("CI"):
+            pytest.fail("CI requires compiled csrc/liblayer_separator_3d.{so,dylib,dll} (run bash csrc/build_layer_separator_3d.sh --test first)")
+        pytest.skip("csrc/liblayer_separator_3d.{so,dylib,dll} not compiled locally (run bash csrc/build_layer_separator_3d.sh)")
+
+    lib = load_layer_separator_3d(so_path)
+    Z, H, W = 12, 16, 16
+    band = np.full((Z, H, W), 0.9, dtype=np.float32)
+    aff = np.full((18, Z, H, W), 0.9, dtype=np.float32)
+    # Two Z-stacked sheets separated across z=5..6 by true Z-axis channels:
+    # ch 2 = (1,0,0) dz=1, ch 5 = (2,0,0) dz=2, ch 10 = (4,0,0) dz=4
+    aff[2, 5, :, :] = 0.02
+    aff[5, 4:6, :, :] = 0.02
+    aff[10, 2:6, :, :] = 0.02
+    lbl, nc = separate_layers_3d(lib, band, aff, config=LayerSeparatorConfig(band_thr=128, min_voxels=10))
+    assert nc == 2 and lbl.shape == (Z, H, W) and lbl.dtype == np.int32
+    top_id = int(lbl[2, 8, 8])
+    bot_id = int(lbl[9, 8, 8])
+    assert top_id > 0 and bot_id > 0 and top_id != bot_id
+    assert int(lbl[2, 2, 2]) == top_id and int(lbl[2, 12, 12]) == top_id
+    assert int(lbl[9, 2, 2]) == bot_id and int(lbl[9, 12, 12]) == bot_id
+
+
+def test_ink_diff_concentrated_letter_vs_muddy_noise_and_causality(tmp_path) -> None:
+    """Verify vesuvius-ink-diff: Red/Green diff, hotspot clustering, muddy penalty, causality ratio, & I/O."""
+    H, W = 256, 256
+    before = np.full((H, W), 0.10, dtype=np.float32)
+    after_clean = before.copy()
+    # Two nearby strokes of one Greek 'T' (separated by 8 px < 200 um cluster gap) -> must cluster into 1 hotspot
+    after_clean[70:80, 90:134] = 0.88
+    after_clean[88:124, 107:117] = 0.85
+    # Cleared false-positive blotch -> turns RED, must NOT create a positive unveiled hotspot
+    before[176:204, 168:196] = 0.82
+    after_clean[176:204, 168:196] = 0.12
+
+    dz = np.zeros((H, W), dtype=np.float32)
+    dz[60:136, 80:146] = 6.5
+    dz[168:212, 160:204] = -5.0
+
+    cfg = InkDiffConfig(voxel_um=9.362, vx_per_px=1.0)
+    diff_rgb = render_ink_diff_rgb(before, after_clean, config=cfg)
+    assert diff_rgb.shape == (H, W, 3) and diff_rgb.dtype == np.uint8
+    assert int(diff_rgb[75, 112, 1]) > 210 and int(diff_rgb[75, 112, 0]) < 15  # crisp green revealed ink
+    assert int(diff_rgb[190, 180, 0]) > 210 and int(diff_rgb[190, 180, 1]) < 15  # crisp red cleared noise
+    assert tuple(int(c) for c in diff_rgb[10, 10]) == (cfg.bg_rgb, cfg.bg_rgb, cfg.bg_rgb)  # neutral unchanged floor
+
+    rep_clean = find_unveiled_ink_hotspots(before, after_clean, config=cfg, dz_map=dz, top_k=5)
+    assert len(rep_clean["hotspots"]) == 1
+    top_clean = rep_clean["hotspots"][0]
+    assert top_clean["rank"] == 1 and top_clean["peak_gain"] > 0.75
+    assert rep_clean["summary"]["cleared_noise_px"] == 28 * 28
+    assert rep_clean["summary"]["causality_ratio"] is not None and rep_clean["summary"]["causality_ratio"] > 10.0
+    assert top_clean["mean_abs_dz"] == pytest.approx(6.5, abs=1e-4)
+
+    # Globally muddy noisy diff with the same letter must get a strictly lower concentration_score
+    rng = np.random.default_rng(7)
+    after_muddy = np.clip(after_clean + rng.uniform(-0.22, 0.28, size=(H, W)).astype(np.float32), 0.0, 1.0)
+    rep_muddy = find_unveiled_ink_hotspots(before, after_muddy, config=cfg, top_k=5)
+    assert rep_muddy["summary"]["muddy_frac"] > 0.30
+    assert rep_clean["summary"]["top_score"] > rep_muddy["summary"]["top_score"]
+
+    # Exact Euclidean gap: 25 px gap (~234 um) > 200 um must NOT merge, whereas 8 px gap (~75 um) DID merge above
+    after_far = before.copy()
+    after_far[40:60, 40:60] = 0.88
+    after_far[40:60, 86:106] = 0.88  # 26 px gap = ~243 um > 200 um
+    rep_far = find_unveiled_ink_hotspots(before, after_far, config=cfg, top_k=5)
+    assert len(rep_far["hotspots"]) == 2
+
+    # Physical-unit scale invariance: 2x finer scan (4.681 um/vx, 2x pixels) scores nearly identically
+    before_2x = np.repeat(np.repeat(before, 2, axis=0), 2, axis=1)
+    after_2x = np.repeat(np.repeat(after_clean, 2, axis=0), 2, axis=1)
+    rep_2x = find_unveiled_ink_hotspots(before_2x, after_2x, config=InkDiffConfig(voxel_um=4.681, vx_per_px=1.0))
+    assert len(rep_2x["hotspots"]) == 1
+    assert rep_2x["hotspots"][0]["area_mm2"] == pytest.approx(top_clean["area_mm2"], rel=0.05)
+    assert rep_2x["hotspots"][0]["concentration_score"] == pytest.approx(top_clean["concentration_score"], rel=0.08)
+
+    # Round-trip load_ink_map (black_on_white PNG, dark uint16 RGB NPY, NaN under black_on_white) & CLI with {0,1} mask
+    import cv2
+    from vesuvius_surface_toolkit.ink_diff import main as ink_diff_main
+
+    b_png = tmp_path / "before.png"
+    a_png = tmp_path / "after.png"
+    cv2.imwrite(str(b_png), np.clip(np.rint((1.0 - before) * 255.0), 0, 255).astype(np.uint8))
+    cv2.imwrite(str(a_png), np.clip(np.rint((1.0 - after_clean) * 255.0), 0, 255).astype(np.uint8))
+    b_loaded = load_ink_map(b_png, black_on_white=True)
+    assert np.allclose(b_loaded, before, atol=0.01)
+
+    # Dark uint16 RGB NPY preserves uint16 scale (200 / 65535 ~= 0.00305, NOT 200 / 255)
+    u16_rgb_p = tmp_path / "dark_u16_rgb.npy"
+    np.save(u16_rgb_p, np.full((16, 16, 3), 200, dtype=np.uint16))
+    assert float(load_ink_map(u16_rgb_p).mean()) == pytest.approx(200.0 / 65535.0, abs=1e-4)
+
+    # NaN in float NPY under black_on_white=True must stay 0.0 (NOT flip to fake 1.0 ink)
+    nan_f_p = tmp_path / "nan_f32.npy"
+    nan_f = np.full((16, 16), 0.2, dtype=np.float32)
+    nan_f[0, 0] = np.nan
+    np.save(nan_f_p, nan_f)
+    loaded_nan = load_ink_map(nan_f_p, black_on_white=True)
+    assert float(loaded_nan[0, 0]) == 0.0 and float(loaded_nan[8, 8]) == pytest.approx(0.8, abs=1e-5)
+
+    # Standard {0, 1} uint8 binary mask passed via CLI --mask must NOT be zeroed out
+    bin_mask_p = tmp_path / "mask_01.npy"
+    np.save(bin_mask_p, np.ones((H, W), dtype=np.uint8))
+    out_dir = tmp_path / "diff_out"
+    rc = ink_diff_main([str(b_png), str(a_png), "--black-on-white", "--mask", str(bin_mask_p), "--out-dir", str(out_dir)])
+    assert rc == 0
+    assert (out_dir / "ink_diff.png").is_file()
+    assert (out_dir / "ink_diff_hotspots.png").is_file()
+    import json
+    rep_json = json.loads((out_dir / "ink_diff_report.json").read_text(encoding="utf-8"))
+    assert rep_json["summary"]["valid_px"] == H * W and len(rep_json["hotspots"]) == 1
+
+    # Edge cases: all-zero, NaN/Inf RGB, Fortran-order RGB, uint16 RGB, empty image, shape mismatch, invalid config
+    z0 = np.zeros((32, 32), dtype=np.float32)
+    rep_z = find_unveiled_ink_hotspots(z0, z0, config=cfg)
+    assert rep_z["hotspots"] == [] and rep_z["summary"]["top_score"] == 0.0
+    nan_rgb = np.full((32, 32, 3), np.nan, dtype=np.float32)
+    assert annotate_hotspots_rgb(nan_rgb, top_clean_list := [{"rank": 1, "bbox_xywh": [4, 4, 10, 10], "peak_gain": 0.5}]).shape == (32, 32, 3)
+    f_order_rgb = np.asfortranarray(np.full((32, 32, 3), 120, dtype=np.uint8))
+    assert annotate_hotspots_rgb(f_order_rgb, top_clean_list).shape == (32, 32, 3)
+    u16_gray = np.full((32, 32), 32768, dtype=np.uint16)
+    ann_u16 = annotate_hotspots_rgb(u16_gray, [])
+    assert abs(int(ann_u16[0, 0, 0]) - 128) <= 1
+    assert annotate_hotspots_rgb(np.zeros((0, 0, 3), dtype=np.uint8), top_clean_list).shape == (0, 0, 3)
+    with pytest.raises(ValueError, match="Shape mismatch"):
+        render_ink_diff_rgb(z0, np.zeros((32, 33), dtype=np.float32))
+    with pytest.raises(ValueError):
+        InkDiffConfig(gain_thr=1.2)
+    with pytest.raises(ValueError):
+        InkDiffConfig(voxel_um=-1.0)
+
+
+def test_layer_separator_overlay_predict_cube_and_cli_self_test(tmp_path: Path) -> None:
+    """Verify 3D layer separator overlay, predict_cube edge cases, load_atlas_aff18 errors, and CLI error/happy paths."""
+    from vesuvius_surface_toolkit import (
+        load_atlas_aff18,
+        predict_cube,
+        render_layer_overlay_rgb,
+        resolve_layer_separator_lib,
+    )
+    from vesuvius_surface_toolkit.layer_separator_3d import main as sep_main
+
+    # 1. Deterministic overlay rendering + NaN/constant CT + float +inf label safety + validation
+    lbl = np.zeros((24, 24), dtype=np.int32)
+    lbl[2:8, 2:22] = 1
+    lbl[14:20, 2:22] = 2
+    ct_nan = np.full((24, 24), 120.0, dtype=np.float32)
+    ct_nan[0, 0] = np.nan
+    ov = render_layer_overlay_rgb(lbl, ct_nan, alpha=0.6)
+    assert ov.shape == (24, 24, 3) and ov.dtype == np.uint8
+    assert not np.array_equal(ov[5, 10], ov[17, 10])
+    lbl_inf = lbl.astype(np.float32)
+    lbl_inf[0, 1] = np.inf
+    ov_inf = render_layer_overlay_rgb(lbl_inf, ct_nan)
+    assert ov_inf.shape == (24, 24, 3) and ov_inf.dtype == np.uint8
+    ov_no_ct = render_layer_overlay_rgb(lbl)
+    assert ov_no_ct.shape == (24, 24, 3) and tuple(ov_no_ct[0, 0]) == (18, 20, 24)
+    with pytest.raises(ValueError):
+        render_layer_overlay_rgb(lbl, np.zeros((10, 10), dtype=np.uint8))
+    with pytest.raises(ValueError):
+        render_layer_overlay_rgb(lbl, alpha=1.5)
+
+    # 2. predict_cube input validation + uint16 auto-scale + dark int + empty cube + device mismatch + eval restore
+    class _DummyAff18(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+            self.last_input_max = 0.0
+
+        def forward(self, x):
+            if x.is_floating_point() and x.numel() > 0:
+                mx = float(x.max().item())
+                mn = float(x.min().item())
+                if 0.0 <= mn and mx <= 1.0001 and mx > 0.0:
+                    raise ValueError(f"Detected [0..1] float CT input (max={mx:.4f})!")
+            self.last_input_dtype = x.dtype
+            self.last_input_max = float(x.max().item())
+            b, _, z, h, w = x.shape
+            band = torch.zeros((b, 1, z, h, w), dtype=torch.float32, device=x.device)
+            norm = torch.zeros((b, 3, z, h, w), dtype=torch.float32, device=x.device)
+            norm[:, 0] = 1.0
+            aff = torch.zeros((b, 18, z, h, w), dtype=torch.float32, device=x.device)
+            off = torch.zeros((b, 3, z, h, w), dtype=torch.float32, device=x.device)
+            return band, norm, aff, off
+
+    dummy_model = _DummyAff18()
+    dummy_model.train()
+    band_p, norm_p, aff_p, off_p = predict_cube(dummy_model, np.full((8, 16, 16), 128, dtype=np.uint8), amp=False)
+    assert dummy_model.training is True  # training flag cleanly restored
+    assert dummy_model.last_input_dtype == torch.uint8
+    assert band_p.shape == (8, 16, 16) and band_p.dtype == np.float32
+    assert norm_p.shape == (3, 8, 16, 16)
+    assert aff_p is not None and aff_p.shape == (18, 8, 16, 16)
+    assert off_p is not None and off_p.shape == (3, 8, 16, 16)
+    assert np.allclose(band_p, 0.5, atol=1e-5)
+
+    # uint16 [0..65535] auto-scales to uint8 [0..255], and dark uint16 (200->1) / int32 (max=1) stay uint8 & never trip [0..1] float guard
+    predict_cube(dummy_model, np.full((8, 16, 16), 65535, dtype=np.uint16), amp=False)
+    assert dummy_model.last_input_dtype == torch.uint8 and dummy_model.last_input_max == pytest.approx(255.0, abs=1e-4)
+    predict_cube(dummy_model, np.full((8, 16, 16), 200, dtype=np.uint16), amp=False)
+    assert dummy_model.last_input_dtype == torch.uint8 and dummy_model.last_input_max == pytest.approx(1.0, abs=1e-4)
+    predict_cube(dummy_model, np.ones((8, 16, 16), dtype=np.int32), amp=False)
+    assert dummy_model.last_input_dtype == torch.uint8 and dummy_model.last_input_max == pytest.approx(1.0, abs=1e-4)
+
+    with pytest.raises(ValueError, match="non-empty"):
+        predict_cube(dummy_model, np.zeros((0, 8, 8), dtype=np.uint8), amp=False)
+    with pytest.raises(ValueError, match="divisible by 8"):
+        predict_cube(dummy_model, np.full((10, 16, 16), 128, dtype=np.uint8), amp=False)
+    with pytest.raises(ValueError, match=r"\[0\.\.1\]"):
+        predict_cube(dummy_model, np.full((8, 16, 16), 0.5, dtype=np.float32), amp=False)
+    with pytest.raises(ValueError, match="does not match model device"):
+        predict_cube(dummy_model, np.full((8, 16, 16), 128, dtype=np.uint8), device="meta", amp=False)
+
+    # 3. Clean actionable errors for missing checkpoint / missing library / CLI validation
+    with pytest.raises(FileNotFoundError):
+        load_atlas_aff18(tmp_path / "does_not_exist.safetensors", atlas_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        resolve_layer_separator_lib(tmp_path / "missing_lib.so")
+
+    with pytest.raises(SystemExit):
+        sep_main(["--npz", str(tmp_path / "x.npz")])  # missing --out-dir
+    with pytest.raises(SystemExit):
+        sep_main(["--npz", str(tmp_path / "x.npz"), "--checkpoint", str(tmp_path / "m.pt"), "--out-dir", str(tmp_path)])
+    with pytest.raises(SystemExit):
+        sep_main(["--npz", str(tmp_path / "x.npz"), "--band-thr", "999", "--out-dir", str(tmp_path)])
+
+    # 4. CLI --self-test returns 0 cleanly
+    assert sep_main(["--self-test"]) == 0
+
+    # 5. Test CLI --npz happy path and missing-key error against compiled C++17 library
+    try:
+        lib_p = resolve_layer_separator_lib()
+    except FileNotFoundError:
+        if os.environ.get("CI"):
+            pytest.fail("CI requires compiled csrc/liblayer_separator_3d.{so,dylib,dll} for CLI --npz test")
+        return
+
+    bad_npz = tmp_path / "bad.npz"
+    np.savez(str(bad_npz), only_band=np.zeros((4, 8, 8), dtype=np.float32))
+    with pytest.raises(ValueError, match="Expected key 'band'"):
+        sep_main(["--npz", str(bad_npz), "--lib", str(lib_p), "--out-dir", str(tmp_path / "bad_out")])
+
+    good_npz = tmp_path / "good.npz"
+    band = np.full((8, 16, 16), 0.9, dtype=np.float32)
+    aff = np.full((18, 8, 16, 16), 0.9, dtype=np.float32)
+    aff[2, 3, :, :] = 0.02
+    aff[5, 2:4, :, :] = 0.02
+    np.savez(str(good_npz), band=band, aff18=aff, ct=np.full((8, 16, 16), 140, dtype=np.uint8))
+    out_dir = tmp_path / "cli_out"
+    assert sep_main(["--npz", str(good_npz), "--lib", str(lib_p), "--min-voxels", "20", "--out-dir", str(out_dir)]) == 0
+    assert (out_dir / "labels_3d.tif").is_file()
+    assert (out_dir / "mid_slice_overlay.png").is_file()
+    assert (out_dir / "summary.json").is_file()
+
+
+def test_sheet_unroller_isometric_tifxyz_and_pr2686_roundtrip(tmp_path: Path) -> None:
+    """Verify zero-warp 1:1 isometric unrolling, torn-sheet non-stretching, micron scaling, and PR #2686 .tifxyz parity."""
+    import tifffile
+    from vesuvius_surface_toolkit import (
+        UnrollConfig,
+        check_pr2686_scale_guard,
+        export_labels_to_tifxyz,
+        extract_slice_centerline,
+    )
+    from vesuvius_surface_toolkit.sheet_unroller import main as unroll_main
+
+    # 1. UnrollConfig physical-micron scaling & validation
+    c4 = UnrollConfig(voxel_um=4.0, min_arc_um=160.0, max_gap_um=200.0)
+    c8 = UnrollConfig(voxel_um=8.0, min_arc_um=160.0, max_gap_um=200.0)
+    assert c4.min_arc_vx == pytest.approx(2.0 * c8.min_arc_vx, rel=1e-5)
+    assert c4.max_gap_vx == pytest.approx(2.0 * c8.max_gap_vx, rel=1e-5)
+    with pytest.raises(ValueError):
+        UnrollConfig(voxel_um=-1.0)
+    with pytest.raises(ValueError):
+        UnrollConfig(origin_zyx=(0.0, float("nan"), 0.0))
+    with pytest.raises(ValueError):
+        UnrollConfig(origin_zyx="123")  # type: ignore[arg-type]
+    # NumPy real scalars accepted cleanly
+    c_np = UnrollConfig(origin_zyx=(np.float32(10.0), np.int64(20), 30.0))
+    assert float(c_np.origin_zyx[0]) == pytest.approx(10.0)
+
+    # 2. Thick 5-px horizontal strip: medial-axis centerline MUST stay dead-center (y=12.0, not edge y=10.0!)
+    thick_m = np.zeros((32, 64), dtype=bool)
+    thick_m[10:15, 6:58] = True
+    xy_thick, hp_thick = extract_slice_centerline(thick_m)
+    assert xy_thick is not None and not hp_thick
+    mid_x = (xy_thick[:, 0] >= 12.0) & (xy_thick[:, 0] <= 50.0)
+    assert float(np.abs(xy_thick[mid_x, 1] - 12.0).mean()) < 0.25
+
+    # Clean curved C-wrap (180-deg turn, single layer) must NOT false-positive as hairpin
+    c_mask = np.zeros((64, 64), dtype=bool)
+    ang = np.linspace(0.0, math.pi, 180)
+    cy = np.rint(32.0 + 18.0 * np.sin(ang)).astype(np.int32)
+    cx = np.rint(32.0 + 18.0 * np.cos(ang)).astype(np.int32)
+    for yv, xv in zip(cy, cx):
+        c_mask[yv - 1 : yv + 2, xv - 1 : xv + 2] = True
+    xy_c, hp_c = extract_slice_centerline(c_mask)
+    assert xy_c is not None and not hp_c
+    assert extract_slice_centerline(np.zeros((16, 16), dtype=bool)) == (None, False)
+
+    # 3. Synthetic 2-sheet curved 3D volume (uint16 labels): sheet 1 intact, sheet 2 torn on one quadrant
+    Z, H, W = 24, 52, 84
+    lab = np.zeros((Z, H, W), dtype=np.uint16)
+    xs = np.arange(8, 76)
+    y1 = np.rint(14.0 + 3.0 * np.sin(xs / 14.0)).astype(np.int32)
+    y2 = np.rint(33.0 + 3.0 * np.sin(xs / 14.0)).astype(np.int32)
+    for z in range(Z):
+        for x, yy1, yy2 in zip(xs, y1, y2):
+            lab[z, yy1 - 2 : yy1 + 3, x] = 1
+            if z < 16 or x < 42:
+                lab[z, yy2 - 2 : yy2 + 3, x] = 2
+
+    cfg = UnrollConfig(voxel_um=9.032, dz_step=1, grid_step=4, min_slices=8, min_arc_um=180.0, origin_zyx=(100.0, 200.0, 300.0))
+    out_dir = tmp_path / "unrolled"
+    exported = export_labels_to_tifxyz(lab, out_dir, config=cfg)
+    assert len(exported) == 2
+    by_id = {e["sheet_id"]: e for e in exported}
+    assert by_id[1]["coverage_pct"] >= 90.0
+    assert by_id[2]["coverage_pct"] < by_id[1]["coverage_pct"] - 10.0  # torn quadrant preserved as blank, not stretched!
+    assert (out_dir / "sheets_manifest.json").is_file()
+
+    # Every exported .tifxyz passes fix_airgaps' PR #2686 scale guard and honors global origin_zyx!
+    for e in exported:
+        tdir = Path(e["tifxyz_dir"])
+        guard = check_pr2686_scale_guard(tdir)
+        assert guard["pr2686_pass"], f"PR #2686 guard failed: {guard}"
+        z_tif = tifffile.imread(tdir / "z.tif")
+        valid_z = z_tif[z_tif >= 0.0]
+        assert float(valid_z.min()) >= 100.0
+
+    # 4. dz_step=4 exact zero-phase-shift Z-interpolation + slanted sheet PR #2686 + NaN/Inf curve resilience
+    from vesuvius_surface_toolkit import unroll_sheet_isometric, write_tifxyz
+
+    curves_slanted = {
+        k: np.column_stack([np.linspace(10.0, 60.0, 51, dtype=np.float32), np.full(51, 20.0 + 4.0 * k, dtype=np.float32)])
+        for k in range(10)
+    }
+    curves_slanted[99] = np.array([[np.nan, np.inf], [1.0, 2.0]], dtype=np.float32)  # out-of-range + NaN/Inf ignored
+    curves_slanted[0][25] = [np.nan, np.nan]  # single NaN vertex filtered cleanly
+    cfg_dz4 = UnrollConfig(voxel_um=9.0, dz_step=4, grid_step=4, min_slices=8, min_arc_um=150.0)
+    xn, yn, zn, vn, _ = unroll_sheet_isometric(curves_slanted, 10, config=cfg_dz4)
+    assert xn.shape[0] == (10 - 1) * 4 + 1  # exact (n_z - 1)*dz_step + 1
+    assert np.allclose(yn[0::4, 20], [20.0 + 4.0 * k for k in range(10)], atol=1e-4)  # zero Z phase shift!
+    slanted_dir = write_tifxyz(tmp_path / "slanted.tifxyz", xn, yn, zn, vn, grid_step=4)
+    assert check_pr2686_scale_guard(slanted_dir)["pr2686_pass"]  # slanted 45-deg sheet still passes PR #2686!
+
+    # Outlier tip resilience + Inf-safe write_tifxyz (zero RuntimeWarnings under -W error::RuntimeWarning)
+    curves_tip = {
+        k: np.column_stack([np.linspace(10.0, 60.0, 51, dtype=np.float32), np.full(51, 20.0, dtype=np.float32)])
+        for k in range(10)
+    }
+    curves_tip[3][0] = [58.0, 20.0]  # single misprojected start tip must NOT drop the slice!
+    xt, yt, zt, vt, _ = unroll_sheet_isometric(curves_tip, 10, config=UnrollConfig(voxel_um=9.0, dz_step=1, min_slices=8, min_arc_um=150.0))
+    assert float(vt[3].mean()) > 0.85
+    xt_inf = xt.copy()
+    vt_inf = vt.copy()
+    xt_inf[0, :8] = np.inf
+    vt_inf[0, :8] = False
+    inf_dir = write_tifxyz(tmp_path / "inf_safe.tifxyz", xt_inf, yt, zt, vt_inf, grid_step=4)
+    assert check_pr2686_scale_guard(inf_dir)["pr2686_pass"]
+
+    # Degenerate grid_step >= dim and float labels rejected cleanly
+    with pytest.raises(ValueError, match="too small"):
+        write_tifxyz(tmp_path / "tiny.tifxyz", xn[:3, :3], yn[:3, :3], zn[:3, :3], vn[:3, :3], grid_step=4)
+    with pytest.raises(ValueError, match="integer dtype"):
+        export_labels_to_tifxyz(lab.astype(np.float32), tmp_path / "float_out")
+
+    # 5. CLI happy path (.tif + .npy) + --self-test + missing/bad-arg errors
+    lbl_tif = tmp_path / "labels.tif"
+    tifffile.imwrite(str(lbl_tif), lab)
+    cli_out = tmp_path / "cli_unroll"
+    assert unroll_main(["--labels", str(lbl_tif), "--out-dir", str(cli_out), "--grid-step", "4"]) == 0
+    assert (cli_out / "sheets_manifest.json").is_file()
+    assert unroll_main(["--self-test"]) == 0
+    with pytest.raises(SystemExit):
+        unroll_main(["--labels", str(tmp_path / "missing_file"), "--out-dir", str(cli_out)])
+    with pytest.raises(SystemExit):
+        unroll_main(["--labels", str(lbl_tif)])  # missing --out-dir
+    with pytest.raises(SystemExit):
+        unroll_main(["--labels", str(lbl_tif), "--out-dir", str(cli_out), "--grid-step", "0"])

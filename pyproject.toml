@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vesuvius-surface-kit"
+version = "0.1.0"
+description = "MIT-licensed 3D papyrus layer separation (Atlas-Aff18 + C++17 3D Mutex Watershed + Normal-Bundle GASP + zero-warp .tifxyz unrolling), automatic .tifxyz air-gap repair, and before/after ink-diff hotspot detection for the Vesuvius Challenge"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "opencv-python-headless>=4.8",
+    "tifffile>=2023.7",
+    "numcodecs>=0.11",
+    "safetensors>=0.4",
+    "torch>=2.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4"]
+hf = ["huggingface-hub>=0.23"]
+
+[project.scripts]
+vesuvius-separate-layers = "vesuvius_surface_toolkit.layer_separator_3d:main"
+vesuvius-unroll-sheets = "vesuvius_surface_toolkit.sheet_unroller:main"
+vesuvius-fix-airgaps = "vesuvius_surface_toolkit.auto_enhance:main"
+vesuvius-ink-diff = "vesuvius_surface_toolkit.ink_diff:main"
+vesuvius-bench-tifxyz = "vesuvius_surface_toolkit.benchmarks.bench_external_tifxyz:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vesuvius_surface_toolkit*"]

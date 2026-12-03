@@ -765,22 +765,33 @@ def compute_non_valley_corridor(
     else:
         both_pref = geom_pref
 
+    on_sign = np.clip(dz_on / 2.0, -1.0, 1.0)
     raw_pref = np.where(
-        has_pos & (~has_neg),
-        1.0,
-        np.where(has_neg & (~has_pos), -1.0, np.where(both, both_pref, 0.0)),
+        on_sheet,
+        on_sign,
+        np.where(
+            has_pos & (~has_neg),
+            1.0,
+            np.where(has_neg & (~has_pos), -1.0, np.where(both, both_pref, 0.0)),
+        ),
     ).astype(np.float32)
-    off_has = off_mask & (has_neg | has_pos)
-    if off_has.any():
-        sig_pref = max(2.0, 300.0 / um_per_px)
-        w_p = off_has.astype(np.float32)
+    valid_pref = on_sheet | (off_mask & (has_neg | has_pos))
+    if valid_pref.any():
+        sig_pref = max(2.0, 350.0 / um_per_px)
+        w_p = valid_pref.astype(np.float32)
         den_p = cv2.GaussianBlur(w_p, (0, 0), sig_pref)
         sm_pref = np.where(den_p > 1e-5, cv2.GaussianBlur(raw_pref * w_p, (0, 0), sig_pref) / np.maximum(den_p, 1e-5), raw_pref)
     else:
         sm_pref = raw_pref
 
-    choose_pos = (has_pos & (~has_neg)) | (both & (sm_pref > 0.0))
-    choose_neg = (has_neg & (~has_pos)) | (both & (sm_pref <= 0.0))
+    # Reject isolated opposite-wrap teleportation: if surrounding coherent papyrus strongly prefers `+`,
+    # do NOT let an off-sheet pixel whose true sheet dipped past +max_off jump > 3 vx onto the `-` wrap.
+    reject_neg = off_mask & has_neg & (~has_pos) & (sm_pref > 0.20) & (dz_neg < -3.0)
+    reject_pos = off_mask & has_pos & (~has_neg) & (sm_pref < -0.20) & (dz_pos > 3.0)
+    rejected = reject_neg | reject_pos
+
+    choose_pos = (has_pos & (~has_neg) & (~reject_pos)) | (both & (sm_pref > 0.0))
+    choose_neg = (has_neg & (~has_pos) & (~reject_neg)) | (both & (sm_pref <= 0.0))
 
     lo_idx = np.where(on_sheet, lo_on, np.where(choose_pos, enter_pos, np.where(choose_neg, -far_neg, 0))).astype(np.int32)
     hi_idx = np.where(on_sheet, hi_on, np.where(choose_pos, far_pos, np.where(choose_neg, -enter_neg, 0))).astype(np.int32)
@@ -803,7 +814,11 @@ def compute_non_valley_corridor(
         dz_atlas = ((1.0 - off_w) * dz_coarse + off_w * dz_fine).astype(np.float32)
     else:
         dz_atlas = dz_coarse
-    dz_atlas = np.where(has_sig, np.clip(dz_atlas, lo_idx.astype(np.float32), hi_idx.astype(np.float32)), 0.0)
+    dz_atlas = np.where(
+        has_sig,
+        np.clip(dz_atlas, lo_idx.astype(np.float32), hi_idx.astype(np.float32)),
+        np.where(rejected, dz_coarse, 0.0),
+    ).astype(np.float32)
     # Papyrus-core corridor guard (evaluated on spatially smoothed bs for low-SNR stability, preserving
     # >= 0.75 vx sub-voxel freedom inside [lo_idx, hi_idx] so thin ~20 um sheets never collapse to width 0).
     core_thr = np.maximum(float(valley_thr), 0.45 * peak_val)
@@ -816,8 +831,8 @@ def compute_non_valley_corridor(
     lo_eff = np.minimum(lo_eff, dz_atlas)
     hi_eff = np.maximum(hi_eff, dz_atlas)
     hw = float(corridor_half_width_vx)
-    dz_lo = np.where(has_sig, np.maximum(lo_eff, dz_atlas - hw), 0.0).astype(np.float32)
-    dz_hi = np.where(has_sig, np.minimum(hi_eff, dz_atlas + hw), 0.0).astype(np.float32)
+    dz_lo = np.where(has_sig, np.maximum(lo_eff, dz_atlas - hw), np.where(rejected, dz_atlas, 0.0)).astype(np.float32)
+    dz_hi = np.where(has_sig, np.minimum(hi_eff, dz_atlas + hw), np.where(rejected, dz_atlas, 0.0)).astype(np.float32)
     return dz_atlas, dz_lo, dz_hi
 
 
@@ -912,6 +927,55 @@ def g3_hv_corridor_refine(
         dz_final = np.clip(sm, dz_lo, dz_hi).astype(np.float32)
     hv_span = float(max(medians) / max(min(medians), 1e-6))
     return dz_final, hv_span
+
+
+def smooth_dz_slope_limited(
+    dz: np.ndarray,
+    valid: np.ndarray | None = None,
+    *,
+    max_slope: float = 0.12,
+    vx_per_px: float = 1.0,
+    n_iters: int = 60,
+) -> np.ndarray:
+    """Anisotropic excess-slope diffusion preventing steep normal-offset cliffs from shearing 3D ink stacks.
+
+    Flux is identically zero where `|grad dz| <= max_slope * vx_per_px`, leaving smooth real sheet
+    undulations and tears untouched while flattening jagged vertical cliffs that smudge 3D slab
+    ink detectors (e.g., Reader V4). Set `max_slope=0.0` to disable (exact no-op).
+    """
+    if not (math.isfinite(max_slope) and float(max_slope) >= 0.0):
+        raise ValueError(f"max_slope must be finite >= 0, got {max_slope}")
+    if not (math.isfinite(vx_per_px) and float(vx_per_px) > 0.0):
+        raise ValueError(f"vx_per_px must be finite > 0, got {vx_per_px}")
+    if int(n_iters) < 0:
+        raise ValueError(f"n_iters must be >= 0, got {n_iters}")
+    u = np.nan_to_num(dz.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0).copy()
+    if u.ndim != 2:
+        raise ValueError(f"Expected 2D (H, W) dz array, got shape {u.shape}")
+    if valid is not None:
+        v = np.asarray(valid, dtype=bool)
+        if v.shape != u.shape:
+            raise ValueError(f"valid shape {v.shape} must match dz shape {u.shape}")
+        u = np.where(v, u, 0.0)
+    else:
+        v = np.ones(u.shape, dtype=bool)
+    if max_slope == 0.0 or n_iters == 0 or u.shape[0] < 2 or u.shape[1] < 2:
+        return u
+    thr = float(max_slope) * float(vx_per_px)
+    mr = v[:, :-1] & v[:, 1:]
+    md = v[:-1, :] & v[1:, :]
+    for _ in range(int(n_iters)):
+        dr = u[:, 1:] - u[:, :-1]
+        dd = u[1:, :] - u[:-1, :]
+        fr = np.where(mr & (np.abs(dr) > thr), np.sign(dr) * (np.abs(dr) - thr), 0.0)
+        fd = np.where(md & (np.abs(dd) > thr), np.sign(dd) * (np.abs(dd) - thr), 0.0)
+        div = np.zeros_like(u)
+        div[:, :-1] += fr
+        div[:, 1:] -= fr
+        div[:-1, :] += fd
+        div[1:, :] -= fd
+        u = np.where(v, u + 0.22 * div, 0.0)
+    return u.astype(np.float32)
 
 
 def compute_valley_crossing_pct(
@@ -1373,6 +1437,12 @@ def main() -> None:
     )
     ap.add_argument("--voxel-um", type=float, default=9.362, help="Level-0 isotropic CT voxel pitch in microns (>0)")
     ap.add_argument("--valley-thr", type=float, default=0.20, help="Sheet-band air-valley threshold in (0, 1)")
+    ap.add_argument(
+        "--max-slope",
+        type=float,
+        default=0.12,
+        help="Max physical normal-offset slope dz/dx (default 0.12 prevents 3D ink-slab shear smudge; 0 disables)",
+    )
     ap.add_argument("--device", type=str, default="cuda", help="PyTorch device (default cuda)")
     ap.add_argument("--check-only", action="store_true", help="Run PR #2686 scale guard only (fast offline check)")
     ap.add_argument("--self-test", action="store_true", help="Run offline unit tests and exit")
@@ -1396,6 +1466,8 @@ def main() -> None:
         ap.error(f"--voxel-um must be > 0, got {args.voxel_um}")
     if not (math.isfinite(args.valley_thr) and 0.0 < args.valley_thr < 1.0):
         ap.error(f"--valley-thr must be in (0, 1), got {args.valley_thr}")
+    if not (math.isfinite(args.max_slope) and args.max_slope >= 0.0):
+        ap.error(f"--max-slope must be finite >= 0, got {args.max_slope}")
 
     if args.hf_home:
         os.environ["HF_HOME"] = args.hf_home
@@ -1430,6 +1502,8 @@ def main() -> None:
     dz_final, hv_span = g3_hv_corridor_refine(
         ct_stack, dz_atlas, dz_lo, dz_hi, max_off=args.max_off, vx_per_px=vx_per_px, voxel_um=args.voxel_um
     )
+    if args.max_slope > 0.0:
+        dz_final = smooth_dz_slope_limited(dz_final, valid, max_slope=args.max_slope, vx_per_px=vx_per_px)
     tilt_deg = detect_fiber_tilt_deg(ct_stack[args.max_off], voxel_um=float(args.voxel_um) * vx_per_px)
     valley_cross_pct = compute_valley_crossing_pct(
         b_stack, dz_final, valid, max_off=args.max_off, valley_thr=args.valley_thr

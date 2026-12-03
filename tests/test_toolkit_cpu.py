@@ -565,3 +565,50 @@ def test_sheet_unroller_isometric_tifxyz_and_pr2686_roundtrip(tmp_path: Path) ->
         unroll_main(["--labels", str(lbl_tif)])  # missing --out-dir
     with pytest.raises(SystemExit):
         unroll_main(["--labels", str(lbl_tif), "--out-dir", str(cli_out), "--grid-step", "0"])
+
+
+def test_fix_airgaps_opposite_wrap_cliff_guard_and_slope_smoothing() -> None:
+    """Regression test for Scroll 1 anti-smudge fixes:
+    1. Off-sheet pixel whose true wrap dipped past +max_off must NOT teleport to opposite -wrap.
+    2. True physical holes (b_stack == 0) must still remain 0.0.
+    3. smooth_dz_slope_limited preserves gentle ramps while flattening jagged vertical cliffs.
+    """
+    from vesuvius_surface_toolkit import smooth_dz_slope_limited
+
+    D, H, W = 17, 128, 128
+    max_off = 8
+    z = np.arange(-max_off, max_off + 1, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((H, W), dtype=np.float32)
+
+    # Coherent drifted sheet at +5.5 vx, EXCEPT in a 16-px center pocket where the true sheet
+    # dips past +max_off (only the opposite neighbor wrap at -6.0 vx is visible inside [-8, +8]).
+    dip = np.hypot(yy - 64.0, xx - 64.0) <= 10.0
+    b_stack = np.where(
+        dip[None],
+        0.90 * np.exp(-0.5 * ((z + 6.0) / 1.1) ** 2),
+        0.90 * np.exp(-0.5 * ((z - 5.5) / 1.2) ** 2),
+    ).astype(np.float32)
+    # Add a true physical hole in the top-left corner (must stay 0.0, never filled!)
+    b_stack[:, :12, :12] = 0.0
+
+    dz_a, dz_lo, dz_hi = compute_non_valley_corridor(b_stack, max_off=max_off, voxel_um=9.362)
+    assert np.isfinite(dz_a).all()
+    assert (dz_lo <= dz_a + 1e-5).all() and (dz_a <= dz_hi + 1e-5).all()
+    # Center dip MUST inherit coherent +wrap (never teleporting to -6.0 vx!)
+    assert float(dz_a[64, 64]) > 2.0, f"Opposite-wrap cliff teleport occurred: dz={float(dz_a[64, 64]):.2f}"
+    # True physical hole stays strictly 0.0
+    assert float(dz_a[2, 2]) == 0.0
+
+    # Gentle ramp (slope = 0.05 <= 0.12) is 100% preserved by smooth_dz_slope_limited
+    ramp = (0.05 * xx).astype(np.float32)
+    ramp_sm = smooth_dz_slope_limited(ramp, max_slope=0.12, vx_per_px=1.0, n_iters=40)
+    assert np.allclose(ramp_sm, ramp, atol=1e-5)
+    # max_slope=0.0 is an exact no-op
+    cliff = np.where(xx >= 64, 10.0, 0.0).astype(np.float32)
+    assert np.array_equal(smooth_dz_slope_limited(cliff, max_slope=0.0), cliff)
+    # Jagged 10-vx cliff has its max gradient reduced cleanly while respecting valid mask
+    valid = np.ones((H, W), dtype=bool)
+    valid[:8, :] = False
+    cliff_sm = smooth_dz_slope_limited(cliff, valid=valid, max_slope=0.12, vx_per_px=1.0, n_iters=60)
+    assert float(np.abs(np.diff(cliff_sm[64, :])).max()) < 2.5
+    assert float(np.abs(cliff_sm[:8, :]).max()) == 0.0

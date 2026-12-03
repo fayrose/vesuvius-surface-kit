@@ -42,6 +42,7 @@ class CorridorConfig:
     corridor_half_width_vx: float = 1.5
     rel_rebound_ratio: float = 0.08
     voxel_um: float = 9.362
+    max_slope: float = 0.12
 
     def __post_init__(self) -> None:
         if int(self.max_off) < 1:
@@ -53,6 +54,8 @@ class CorridorConfig:
         if not (math.isfinite(self.rel_rebound_ratio) and float(self.rel_rebound_ratio) >= 0.0):
             raise ValueError(f"rel_rebound_ratio must be finite >= 0, got {self.rel_rebound_ratio}")
         _check_pos_finite("voxel_um", self.voxel_um)
+        if not (math.isfinite(self.max_slope) and float(self.max_slope) >= 0.0):
+            raise ValueError(f"max_slope must be finite >= 0, got {self.max_slope}")
 
 
 @dataclass(frozen=True)

@@ -33,6 +33,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "render_layer_overlay_rgb": (".layer_separator_3d", "render_layer_overlay_rgb"),
     "resolve_layer_separator_lib": (".layer_separator_3d", "resolve_layer_separator_lib"),
     "separate_layers_3d": (".layer_separator_3d", "separate_layers_3d"),
+    "smooth_dz_slope_limited": (".auto_enhance", "smooth_dz_slope_limited"),
     "solve_gasp_average_linkage": (".layer_separator_3d", "solve_gasp_average_linkage"),
     "unroll_sheet_isometric": (".sheet_unroller", "unroll_sheet_isometric"),
     "write_tifxyz": (".sheet_unroller", "write_tifxyz"),

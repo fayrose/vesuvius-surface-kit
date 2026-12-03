@@ -135,26 +135,28 @@ exported = export_labels_to_tifxyz(labels_i32, "./tifxyz_sheets", config=UnrollC
 
 #### Why Pairwise Affinities? Controlled Ablation vs. `m7`, `lasagna`, `DINOvol` & Learned Embeddings
 
-Evaluated with `vesuvius-eval-cubes` (`eval_cubes.py`, exact CREMI foreground `(gt >= 0) & (pred > 0)`, **VOI in nats (`np.log`; `1 nat = 1.443 bits`)**) on the same `N=110` held-out public `ATLAS-15k` cubes (`79 PHerc1447 + 18 PHerc0846A + 13 PHerc0211`, calibrated on a separate `dev` split), showing matched foreground coverage (`Cov`):
+Evaluated with `vesuvius-eval-cubes` (`eval_cubes.py`, exact CREMI foreground `(gt >= 0) & (pred > 0)`, **VOI in nats (`np.log`; `1 nat = 1.443 bits`)**) on the same `N=110` held-out public `ATLAS-15k` cubes (`79 PHerc1447 + 18 PHerc0846A + 13 PHerc0211`, calibrated on a separate `dev` split), sorted worst → best VOI:
 
 | Method | FG Cov | `N=110` ARI ↑ | `N=110` VOI (nats) ↓ | `N=110` Merge ↓ | `Dense-40` VOI ↓ |
 |---|---:|---:|---:|---:|---:|
-| `scrollprize/surface_m7_nnunet` (`192³` zero-pad + 8-flip TTA `@0.15`) | `0.41` | `0.694` | `0.362` | `0.346` | `0.340` |
-| `scrollprize/surface_m7_nnunet` (`192³` zero-pad + 8-flip TTA `@0.50`) | `0.30` | `0.910` | `0.125` | `0.088` | `0.109` |
-| `scrollprize/surface_m7_nnunet` (`128³` direct + 8-flip TTA `@0.50`) | `0.23` | `0.916` | `0.103` | `0.031` | `0.080` |
+| `scrollprize/surface_m7_nnunet` (`192³` + 8× TTA, `@0.15`) | `0.41` | `0.694` | `0.362` | `0.346` | `0.340` |
 | `scrollprize/lasagna` (`model_current.pt`, `cos` CC) | `0.36` | `0.804` | `0.289` | `0.251` | `0.363` |
-| `AtlasMiniH` 3D CC (`band_thr=0.50`) | `0.38` | `0.936` | `0.089` | `0.069` | `0.114` |
-| `AtlasMiniH` 3D CC (`band_thr=0.35`) | `0.49` | `0.859` | `0.170` | `0.157` | `0.198` |
+| `AtlasMiniH` 3D CC (`@0.35`) | `0.49` | `0.859` | `0.170` | `0.157` | `0.198` |
+| ↳ `+ DINOvol /8` ViT (zero-shot) + Mutex | `0.49` | `0.882` | `0.182` | `0.092` | `0.207` |
 | ↳ `+ scrollprize/surface_m7_nnunet` dec feats + Mutex | `0.49` | `0.874` | `0.174` | `0.132` | `0.190` |
 | ↳ `+ scrollprize/lasagna` features + Mutex | `0.49` | `0.859` | `0.170` | `0.157` | `0.198` |
 | ↳ `+ DINOvol /1` skip (zero-shot) + Mutex | `0.49` | `0.861` | `0.168` | `0.155` | `0.193` |
-| ↳ `+ DINOvol /8` ViT (zero-shot) + Mutex | `0.49` | `0.882` | `0.182` | `0.092` | `0.207` |
+| `scrollprize/surface_m7_nnunet` (`192³` + 8× TTA, `@0.50`) | `0.30` | `0.910` | `0.125` | `0.088` | `0.109` |
+| `scrollprize/surface_m7_nnunet` (`128³` + 8× TTA, `@0.50`) | `0.23` | `0.916` | `0.103` | `0.031` | `0.080` |
+| `AtlasMiniH` 3D CC (`@0.50`) | `0.38` | `0.936` | `0.089` | `0.069` | `0.114` |
 | `Atlas-Emb16` (40k views, 16-d learned) + Mutex | `0.49` | `0.960` | `0.081` | `0.023` | `0.102` |
 | **`Atlas-Aff18` (40k views, single-pass) + Full-3D Mutex** | **`0.49`** | **`0.967`** | **`0.057`** | **`0.016`** | **`0.072`** |
 
-- **Affinities vs. compute-matched learned embeddings (`Atlas-Emb16`, same `AtlasMiniH` backbone + `ATLAS-15k` cubes + `40k` views + EMA):** `Atlas-Aff18` cuts VOI by **`~30%`** on both `N=110` (`0.0567` vs `0.0812`, paired bootstrap 95% CI `[0.0064, 0.0429]`) and `Dense-40` (`0.0717` vs `0.1017`), winning across all 3 test scrolls and both inside (`0.0708` vs `0.1080`) and outside (`0.0504` vs `0.0691`) `val[:250]`. Fine-tuning the surface band alone takes plain 3D CC (`band_thr=0.35`) from `0.170 → 0.130`, and adding 18-ch affinities + Mutex cuts it to `0.057` (`10×` fewer merges than `AtlasMiniH` CC at matched `0.49` coverage).
-- **External surface models (`m7`, `lasagna`, `DINOvol`):** `m7` (`scrollprize/surface_m7_nnunet`, official nnU-Net `CTNormalization` + 8-flip mirror TTA, trained on `Dataset100_VesuviusSurface` rather than `ATLAS-15k` recto bands) predicts thinner ridges (`0.23–0.30` cov at `@0.50`, `VOI 0.103–0.125`, `~2×` higher than single-pass `Atlas-Aff18` even at `~2×` lower coverage; without mirror TTA `m7 @0.50` drops to `0.203`) and merges heavily (`0.346`) when lowered to `@0.15` (`0.41` cov). Scroll breakdown at matched `~0.25` cov shows `m7` is on par on `PHerc0139` (`0.050` vs `0.057`) while degrading sharply on `PHerc0846A` (`0.345` vs `0.035`) and `PHerc1447` (`0.077` vs `0.051`). `scrollprize/lasagna` predicts periodic `cos(2π·winding)` + normals (shared across parallel adjacent sheets — built for winding fitting rather than splitting touching sheets); zero-shot `DINOvol /8` and `m7` decoder features slightly raised ARI (`0.859 → 0.874–0.882`) without lowering VOI.
-- **Cross-tile seam consistency:** Shifting a `96³` crop by `32 vx` dropped `Atlas-Emb16`'s raw overlap embedding cosine to `0.37` (`0.45 → 0.37` from step `1,667 → 3,334` as clusters sharpened), confirming per-voxel embeddings rotate across tiles and cannot be directly Hann-blended. Even converting embeddings to affinities per tile first (valid interior offsets in both crops) remained noisier on longer offsets (`0.094` vs `0.062` MAE; `0.049` vs `0.039` overall) than direct `Atlas-Aff18`.
+**Key findings:**
+- **Pairwise affinities beat learned 16-d embeddings by `~30%` VOI at matched compute (`40k` views, same `AtlasMiniH` backbone, `ATLAS-15k` cubes, and EMA):** `0.057` vs `0.081` on `N=110` (paired bootstrap 95% CI `[0.0064, 0.0429]`), `0.072` vs `0.102` on `Dense-40`, winning across all 3 test scrolls and both inside (`0.071` vs `0.108`) and outside (`0.050` vs `0.069`) `val[:250]`. Fine-tuning the surface band alone takes plain 3D CC (`@0.35`) from `0.170 → 0.130`, and adding 18-ch affinities + Mutex cuts it to `0.057` (`10×` fewer merges at `0.49` coverage).
+- **Embeddings rotate across tile seams:** Shifting a `96³` crop by `32 vx` dropped `Atlas-Emb16`'s raw embedding cosine on the exact same overlap voxels to `0.37` (worsening from `0.45 → 0.37` between steps `1,667` and `3,334`), so embeddings cannot be directly Hann-blended across tiles. Even converting embeddings to affinities per tile first (valid interior offsets only) remained noisier on longer offsets (`0.094` vs `0.062` MAE; `0.049` vs `0.039` overall) than direct `Atlas-Aff18`.
+- **vs. `m7` (`scrollprize/surface_m7_nnunet`, official `CTNormalization` + 8-flip mirror TTA):** Single-pass `Atlas-Aff18 + Mutex` gets **`~2×` lower VOI** than 8-flip `m7 @0.50` (`0.057` vs `0.103–0.125`) with much higher coverage (`0.49` vs `0.23–0.30`) and `8×` fewer forward passes. Lowering `m7` to `@0.15` (`0.41` cov) causes heavy merges (`0.346`), while tightening Atlas to `@0.65` (`~0.25` cov) still keeps Atlas `~2×` lower VOI (`0.046–0.052`). By scroll (at `~0.25` cov): `m7` and Atlas tie on `PHerc0139` (`0.050` vs `0.057`), then diverge on `PHerc0846A` (`0.345` vs `0.035`), `PHerc0211` (`0.114` vs `0.077`), and `PHerc1447` (`0.077` vs `0.051`). *(Fair caveat: `m7` was trained on `Dataset100_VesuviusSurface` rather than `ATLAS-15k` recto bands, so Atlas models are more in-domain here.)*
+- **vs. zero-shot `lasagna` & `DINOvol`:** `scrollprize/lasagna`'s periodic cosine & normal channels repeat on neighboring parallel sheets (great for winding fitting, not for cutting touching sheets); zero-shot `DINOvol /1 & /8` features did not improve VOI over plain 3D CC at matched `0.49` coverage.
 
 #### Real 3D Scroll Unrolling (4 Public Scrolls)
 

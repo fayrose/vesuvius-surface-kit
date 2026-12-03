@@ -85,6 +85,14 @@ vesuvius-separate-layers --band band_prob.npy --aff aff18_prob.npy --export-tifx
 
 # Standalone local arc-length .tifxyz export from any 3D sheet-ID volume (.tif/.npy)
 vesuvius-unroll-sheets --labels ./sep_out/labels_3d.tif --voxel-um 9.032 --out-dir ./tifxyz_sheets
+
+# Reproducible training from multi-sheet .npz cubes (single GPU or multi-GPU via torchrun)
+torchrun --nproc_per_node=8 -m vesuvius_surface_toolkit.train_aff18 \
+    --cache-dir ./atlas15k_cubes --atlas-dir ./atlas-mini-h --out-dir ./runs/atlas_aff18
+
+# Reproduce held-out ARI / VOI_tot / VOI_merge / VOI_split cube benchmark (3D CC vs Mutex Watershed)
+vesuvius-eval-cubes --cubes-dir ./atlas15k_cubes/validation --val-split 60 \
+    --checkpoint ./weights/atlas_aff18_flagship.safetensors --atlas-dir ./atlas-mini-h
 ```
 
 ```python
@@ -251,4 +259,6 @@ python -W error::RuntimeWarning -m vesuvius_surface_toolkit.sheet_unroller --sel
 python -W error::RuntimeWarning -m vesuvius_surface_toolkit.auto_enhance --self-test
 python -W error::RuntimeWarning -m vesuvius_surface_toolkit.ink_diff --self-test
 python -W error::RuntimeWarning -m vesuvius_surface_toolkit.benchmarks.bench_external_tifxyz --self-test
+python -W error::RuntimeWarning -m vesuvius_surface_toolkit.train_aff18 --self-test
+python -W error::RuntimeWarning -m vesuvius_surface_toolkit.eval_cubes --self-test
 ```

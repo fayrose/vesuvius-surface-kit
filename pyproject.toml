@@ -29,6 +29,8 @@ vesuvius-unroll-sheets = "vesuvius_surface_toolkit.sheet_unroller:main"
 vesuvius-fix-airgaps = "vesuvius_surface_toolkit.auto_enhance:main"
 vesuvius-ink-diff = "vesuvius_surface_toolkit.ink_diff:main"
 vesuvius-bench-tifxyz = "vesuvius_surface_toolkit.benchmarks.bench_external_tifxyz:main"
+vesuvius-train-aff18 = "vesuvius_surface_toolkit.train_aff18:main"
+vesuvius-eval-cubes = "vesuvius_surface_toolkit.eval_cubes:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

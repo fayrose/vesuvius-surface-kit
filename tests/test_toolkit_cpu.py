@@ -968,3 +968,65 @@ class AtlasMiniH(nn.Module):
     tifffile.imwrite(bad_sc / "z.tif", np.full_like(gx_s, 10.0))
     (bad_sc / "meta.json").write_text('{"scale": [0.1, 0.1]}', encoding="utf-8")
     assert check_pr2686_scale_guard(bad_sc)["pr2686_pass"] is False
+
+
+def test_train_aff18_and_eval_cubes_reproducibility(tmp_path: Path) -> None:
+    """Verify MIT training pipeline (`train_aff18`) and CREMI foreground ARI/VOI evaluator (`eval_cubes`)."""
+    from vesuvius_surface_toolkit.eval_cubes import compute_foreground_ari_voi, segment_band_cc_3d
+    from vesuvius_surface_toolkit.train_aff18 import (
+        AtlasAff18Dataset,
+        compute_multitask_loss,
+        discover_cube_records,
+        save_safetensors_state,
+    )
+
+    # 1. Exact ARI / VOI identities on synthetic two-sheet 3D cube
+    gt = np.full((12, 12, 12), -1, dtype=np.int32)
+    gt[:, 2:5, :] = 0
+    gt[:, 7:10, :] = 1
+    assert compute_foreground_ari_voi(gt, np.where(gt >= 0, gt + 1, 0))["ari"] == 1.0
+    m_merge = compute_foreground_ari_voi(gt, np.where(gt >= 0, 1, 0))
+    assert m_merge["voi_split"] == 0.0 and abs(m_merge["voi_merge"] - math.log(2.0)) < 1e-4
+    pr_split = np.where(gt >= 0, gt + 1, 0)
+    pr_split[:, 2:5, 6:] = 3
+    m_split = compute_foreground_ari_voi(gt, pr_split)
+    assert m_split["voi_merge"] == 0.0 and m_split["voi_split"] > 0.3
+    cc = segment_band_cc_3d((gt >= 0).astype(np.float32), band_thr=0.5, min_voxels=10)
+    assert compute_foreground_ari_voi(gt, cc)["ari"] == 1.0
+
+    # 2. Training dataset discovery, augmentation, multi-task loss backward, and safetensors save
+    Z, Y, X = 16, 16, 16
+    ct = np.full((Z, Y, X), 120, dtype=np.uint8)
+    tgt = np.zeros((Z, Y, X), dtype=np.uint8)
+    tgt[:, 4:7, :] = 255
+    tgt[:, 10:13, :] = 255
+    code = np.full((Z, Y, X), 3, dtype=np.uint8)
+    code[:, 4:7, :] = 1
+    code[:, 7:10, :] = 2
+    code[:, 10:13, :] = 1
+    nid = np.full((Z, Y, X), -1, dtype=np.int16)
+    nid[:, 4:7, :] = 0
+    nid[:, 10:13, :] = 1
+    normal = np.zeros((3, Z, Y, X), dtype=np.int8)
+    normal[1, :, 4:13, :] = 127
+    off = np.zeros((3, Z, Y, X), dtype=np.int16)
+    for k in range(3):
+        np.savez_compressed(tmp_path / f"cube_{k}.npz", ct=ct, target=tgt, code=code, normal=normal, nid=nid, center_off=off)
+
+    tr, va = discover_cube_records(tmp_path)
+    assert len(tr) == 2 and len(va) == 1
+    ds = AtlasAff18Dataset(tr, augment=True, scale_lowsnr=False, seed=7)
+    c_t, t_t, cd_t, n_t, nid_t, o_t = ds[0]
+    assert c_t.shape == (Z, Y, X) and n_t.shape == (3, Z, Y, X)
+
+    b_log = torch.randn(1, 1, Z, Y, X, requires_grad=True)
+    n_pr = torch.nn.functional.normalize(torch.randn(1, 3, Z, Y, X), dim=1).requires_grad_(True)
+    aff_log = torch.randn(1, len(AFF_OFFSETS), Z, Y, X, requires_grad=True)
+    off_pr = torch.randn(1, 3, Z, Y, X, requires_grad=True)
+    loss = compute_multitask_loss(b_log, n_pr, aff_log, off_pr, t_t[None], cd_t[None], n_t[None], nid_t[None], o_t[None])
+    loss.backward()
+    assert torch.isfinite(loss) and aff_log.grad is not None and float(aff_log.grad.abs().sum().item()) > 0.0
+
+    st_p = tmp_path / "trained.safetensors"
+    save_safetensors_state({"aff_head.weight": torch.ones(18, 32, 1, 1, 1)}, st_p)
+    assert st_p.is_file() and st_p.stat().st_size > 16

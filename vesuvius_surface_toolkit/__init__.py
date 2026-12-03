@@ -17,6 +17,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "UnrollConfig": (".config", "UnrollConfig"),
     "annotate_hotspots_rgb": (".ink_diff", "annotate_hotspots_rgb"),
     "check_pr2686_scale_guard": (".auto_enhance", "check_pr2686_scale_guard"),
+    "compute_foreground_ari_voi": (".eval_cubes", "compute_foreground_ari_voi"),
     "compute_non_valley_corridor": (".auto_enhance", "compute_non_valley_corridor"),
     "compute_valley_crossing_pct": (".auto_enhance", "compute_valley_crossing_pct"),
     "detect_fiber_tilt_deg": (".auto_enhance", "detect_fiber_tilt_deg"),

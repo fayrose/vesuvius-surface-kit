@@ -133,15 +133,18 @@ exported = export_labels_to_tifxyz(labels_i32, "./tifxyz_sheets", config=UnrollC
 
 *\*Each ablation row uses its own `rep_boost` locked on `dev60` before evaluating `N=110`. All 170 cubes are excluded from training; 34 of the 110 cubes overlapped the 250-cube validation set used for EMA checkpoint selection during training.*
 
-#### Why Pairwise Affinities? Controlled Ablation vs. Embeddings, `DINOvol` & `lasagna`
+#### Why Pairwise Affinities? Controlled Ablation vs. `m7`, `lasagna`, `DINOvol` & Learned Embeddings
 
 Evaluated with `vesuvius-eval-cubes` (`eval_cubes.py`, exact CREMI foreground `(gt >= 0) & (pred > 0)`, **VOI in nats (`np.log`; `1 nat = 1.443 bits`)**) on the same `N=110` held-out public `ATLAS-15k` cubes (`79 PHerc1447 + 18 PHerc0846A + 13 PHerc0211`, calibrated on a separate `dev` split), showing matched foreground coverage (`Cov`):
 
 | Method | FG Cov | `N=110` ARI ↑ | `N=110` VOI (nats) ↓ | `N=110` Merge ↓ | `Dense-40` VOI ↓ |
 |---|---:|---:|---:|---:|---:|
+| `scrollprize/surface_m7_nnunet` (`fold_0`, 3D CC `@0.15`) | `0.38` | `0.613` | `0.476` | `0.449` | `0.551` |
+| `scrollprize/surface_m7_nnunet` (`fold_0`, 3D CC `@0.50`) | `0.26` | `0.847` | `0.203` | `0.140` | `0.188` |
 | `scrollprize/lasagna` (`model_current.pt`, `cos` CC) | `0.36` | `0.804` | `0.289` | `0.251` | `0.363` |
 | `AtlasMiniH` 3D CC (`band_thr=0.50`) | `0.38` | `0.936` | `0.089` | `0.069` | `0.114` |
 | `AtlasMiniH` 3D CC (`band_thr=0.35`) | `0.49` | `0.859` | `0.170` | `0.157` | `0.198` |
+| ↳ `+ scrollprize/surface_m7_nnunet` dec feats + Mutex | `0.49` | `0.874` | `0.174` | `0.132` | `0.190` |
 | ↳ `+ scrollprize/lasagna` features + Mutex | `0.49` | `0.859` | `0.170` | `0.157` | `0.198` |
 | ↳ `+ DINOvol /1` skip (zero-shot) + Mutex | `0.49` | `0.861` | `0.168` | `0.155` | `0.193` |
 | ↳ `+ DINOvol /8` ViT (zero-shot) + Mutex | `0.49` | `0.882` | `0.182` | `0.092` | `0.207` |
@@ -149,7 +152,7 @@ Evaluated with `vesuvius-eval-cubes` (`eval_cubes.py`, exact CREMI foreground `(
 | **`Atlas-Aff18` (40k views) + Full-3D Mutex** | **`0.49`** | **`0.967`** | **`0.057`** | **`0.016`** | **`0.072`** |
 
 - **Affinities vs. compute-matched learned embeddings (`Atlas-Emb16`, same `AtlasMiniH` backbone + `ATLAS-15k` cubes + `40k` views + EMA):** `Atlas-Aff18` cuts VOI by **`~30%`** on both `N=110` (`0.0567` vs `0.0812`, paired bootstrap 95% CI `[0.0064, 0.0429]`) and `Dense-40` (`0.0717` vs `0.1017`), winning across all 3 test scrolls and both inside (`0.0708` vs `0.1080`) and outside (`0.0504` vs `0.0691`) `val[:250]`. Fine-tuning the surface band alone takes plain 3D CC (`band_thr=0.35`) from `0.170 → 0.130`, and adding 18-ch affinities + Mutex cuts it to `0.057` (`10×` fewer merges than `AtlasMiniH` CC at matched `0.49` coverage).
-- **Zero-shot `lasagna` & `DINOvol`:** `scrollprize/lasagna` predicts periodic `cos(2π·winding)` + normals (shared across parallel adjacent sheets — built for winding fitting rather than splitting touching sheets); zero-shot `DINOvol /8` slightly raised ARI (`0.859 → 0.882`) but added splits on its coarse `/8` grid.
+- **External surface models (`m7`, `lasagna`, `DINOvol`):** `m7` (`scrollprize/surface_m7_nnunet`, official `CTNormalization`, trained on `Dataset100_VesuviusSurface` rather than `ATLAS-15k` recto bands) predicts thinner ridges (`0.26` cov at `@0.50`, `3.6×` higher VOI than `Atlas-Aff18`) and merges heavily (`0.449`) when thresholded lower (`@0.15`) to recover `0.38` coverage. `scrollprize/lasagna` predicts periodic `cos(2π·winding)` + normals (shared across parallel adjacent sheets — built for winding fitting rather than splitting touching sheets); zero-shot `DINOvol /8` and `m7` decoder features slightly raised ARI (`0.859 → 0.874–0.882`) without lowering VOI.
 - **Cross-tile seam consistency:** Shifting a `96³` crop by `32 vx` dropped `Atlas-Emb16`'s raw overlap embedding cosine to `0.37` (`0.45 → 0.37` from step `1,667 → 3,334` as clusters sharpened), confirming per-voxel embeddings rotate across tiles and cannot be directly Hann-blended. Even converting embeddings to affinities per tile first (valid interior offsets in both crops) remained noisier on longer offsets (`0.094` vs `0.062` MAE; `0.049` vs `0.039` overall) than direct `Atlas-Aff18`.
 
 #### Real 3D Scroll Unrolling (4 Public Scrolls)

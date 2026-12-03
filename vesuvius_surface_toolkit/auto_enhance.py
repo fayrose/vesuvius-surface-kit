@@ -1327,10 +1327,15 @@ def sparse_surface_atlas_eval(
     is_plus = False
     has_aff = False
     if ckpt_path:
-        ckp = Path(ckpt_path)
+        ckp = Path(ckpt_path).expanduser()
         if not ckp.is_file():
             raise FileNotFoundError(f"Checkpoint file not found: {ckp}")
-        if ckp.suffix == ".safetensors":
+        with open(ckp, "rb") as _fh:
+            _hdr = _fh.read(10)
+        _is_st = ckp.suffix.lower() == ".safetensors" or (
+            len(_hdr) >= 10 and 2 <= int.from_bytes(_hdr[:8], "little") <= 100_000_000 and _hdr[8:9] == b"{"
+        )
+        if _is_st:
             from safetensors.torch import load_file
 
             sd = load_file(str(ckp), device="cpu")

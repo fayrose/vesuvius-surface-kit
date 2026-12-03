@@ -753,3 +753,14 @@ def test_adversarial_blind_spots_airgaps_unroller_atlas_and_ink_diff(tmp_path: P
     np.save(f_over, np.array([[0.0, 200.0], [255.05, 128.0]], dtype=np.float32))
     ink_o = load_ink_map(f_over)
     assert float(ink_o[0, 1]) > 0.75, f"Float [0..255.05] crushed by 65535: {ink_o}"
+
+    # 5c. _is_safetensors_file detects extensionless HF cache blobs (hf_hub_download symlink resolution)
+    from vesuvius_surface_toolkit.models.atlas_plus import _is_safetensors_file
+
+    blob_p = tmp_path / "595a31eee3783f5404a488bae23700c8e1f32d42"
+    hdr = b'{"__metadata__":{}}'
+    blob_p.write_bytes(len(hdr).to_bytes(8, "little") + hdr)
+    assert _is_safetensors_file(blob_p, blob_p) is True
+    pt_p = tmp_path / "weights.pt"
+    pt_p.write_bytes(b"PK\x03\x04dummyzip")
+    assert _is_safetensors_file(pt_p, pt_p) is False

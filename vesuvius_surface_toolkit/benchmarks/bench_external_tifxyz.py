@@ -918,13 +918,18 @@ def run_volume_unroll_benchmark(
         elif method == "atlas_aff18":
             if not args.atlas_ckpt:
                 continue
-            ckp = Path(args.atlas_ckpt)
-            if ckp.suffix == ".safetensors":
+            ckp = Path(args.atlas_ckpt).expanduser()
+            with open(ckp, "rb") as _fh:
+                _hdr = _fh.read(10)
+            _is_st = ckp.suffix.lower() == ".safetensors" or (
+                len(_hdr) >= 10 and 2 <= int.from_bytes(_hdr[:8], "little") <= 100_000_000 and _hdr[8:9] == b"{"
+            )
+            if _is_st:
                 from safetensors.torch import load_file
                 sd = load_file(str(ckp), device="cpu")
             else:
                 ck = torch.load(str(ckp), map_location="cpu", weights_only=True)
-                sd = ck.get("ema") or ck.get("model") or ck if isinstance(ck, dict) else ck
+                sd = ck.get("ema") or ck.get("model") or ck.get("state_dict") or ck if isinstance(ck, dict) else ck
             model = build_atlas_plus(atlas_mod, use_aff=True, use_off=any(k.startswith("off_head.") for k in sd)).to(dev)
             model.load_state_dict(sd, strict=True)
             model.eval()

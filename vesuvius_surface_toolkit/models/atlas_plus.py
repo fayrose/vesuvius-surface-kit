@@ -135,6 +135,22 @@ def compute_affinity_loss(aff_logits: torch.Tensor, nid: torch.Tensor, neg_weigh
     return total_loss / max(n_active, 1)
 
 
+def _is_safetensors_file(raw_path: Path, resolved_path: Path) -> bool:
+    """Detect safetensors checkpoints even when hf_hub_download returns a symlink to an extensionless blob."""
+    if raw_path.suffix.lower() == ".safetensors" or resolved_path.suffix.lower() == ".safetensors":
+        return True
+    try:
+        with open(resolved_path, "rb") as f:
+            hdr = f.read(10)
+        if len(hdr) >= 10:
+            n = int.from_bytes(hdr[:8], "little")
+            if 2 <= n <= 100_000_000 and hdr[8:9] == b"{":
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def load_atlas_aff18(
     checkpoint_path: str | Path,
     atlas_dir: str | Path | None = None,
@@ -154,7 +170,8 @@ def load_atlas_aff18(
         use_off: Enable 3-channel 3D sheet-center offset head (default True).
         strict: Enforce exact key match (`strict=True` verified with 0 missing / 0 unexpected keys).
     """
-    ckpt_p = Path(checkpoint_path).expanduser().resolve()
+    raw_p = Path(checkpoint_path).expanduser()
+    ckpt_p = raw_p.resolve()
     if not ckpt_p.is_file():
         raise FileNotFoundError(f"Atlas-Aff18 checkpoint not found at {ckpt_p}")
 
@@ -171,7 +188,7 @@ def load_atlas_aff18(
 
     dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    if ckpt_p.suffix.lower() == ".safetensors":
+    if _is_safetensors_file(raw_p, ckpt_p):
         from safetensors.torch import load_file as load_safetensors
 
         sd = load_safetensors(str(ckpt_p), device="cpu")

@@ -3,6 +3,7 @@
 [![CI](https://github.com/fayrose/vesuvius-surface-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/fayrose/vesuvius-surface-kit/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
+[![Weights: Hugging Face](https://img.shields.io/badge/Hugging%20Face-larlyssa%2Fvesuvius--atlas--aff18-yellow.svg)](https://huggingface.co/larlyssa/vesuvius-atlas-aff18)
 
 **Open-source tools to unroll crushed 3D X-ray scans of ancient Herculaneum scrolls and repair surface drift so hidden Greek ink becomes readable.**
 
@@ -22,7 +23,7 @@ Two thousand years after Mount Vesuvius buried the Herculaneum library, the carb
 | **2. Air-Gap Surface Snap** (`fix_airgaps`) | Unwrapped `.tifxyz` surfaces drift off the papyrus into dark air gaps, hiding ink | **4×–7× less zoom air-gap void** at native `1 vx/px` with cliff guard & multiscale `--max-slope 0.10`; improves peak ink with zero background smudge | `vesuvius-fix-airgaps` |
 | **3. Ink Change Maps & Hotspots** (`ink_diff`) | Hard to tell if a surface or model change revealed real letters or just muddy noise | Pure-CPU signed Red/Green diff maps + physical-micron hotspot ranking (`<0.5 s`) | `vesuvius-ink-diff` |
 
-*License boundary:* All code in this repository is **MIT**. The optional pretrained `Atlas-Aff18` 3D affinity weights (fine-tuned from `Qualzz20/atlas-mini-h` on `Qualzz20/ATLAS-15k`) inherit **CC BY-NC 4.0** and are hosted separately on Hugging Face; the C++17 3D solver itself is model-agnostic.
+*License boundary:* All code in this repository is **MIT**. The optional pretrained `Atlas-Aff18` 3D affinity weights (fine-tuned from `Qualzz20/atlas-mini-h` on `Qualzz20/ATLAS-15k`) inherit **CC BY-NC 4.0** and are hosted separately on Hugging Face at **[`larlyssa/vesuvius-atlas-aff18`](https://huggingface.co/larlyssa/vesuvius-atlas-aff18)**; the C++17 3D solver itself is model-agnostic.
 
 ---
 
@@ -31,7 +32,7 @@ Two thousand years after Mount Vesuvius buried the Herculaneum library, the carb
 ```bash
 git clone https://github.com/fayrose/vesuvius-surface-kit.git
 cd vesuvius-surface-kit
-pip install -e .
+pip install -e ".[hf]"
 
 # Compile the zero-dependency C++17 3D layer separator and run its unit tests
 bash csrc/build_layer_separator_3d.sh --test
@@ -41,6 +42,9 @@ bash csrc/build_layer_separator_3d.sh --test
 ```bash
 git clone https://huggingface.co/Qualzz20/atlas-mini-h ./atlas-mini-h
 export ATLAS_MINI_H_DIR="$(pwd)/atlas-mini-h"
+
+# Download pretrained Atlas-Aff18 weights (270 MB, CC BY-NC 4.0) from Hugging Face
+hf download larlyssa/vesuvius-atlas-aff18 atlas_aff18_flagship.safetensors --local-dir ./weights
 ```
 
 ---
@@ -63,7 +67,7 @@ export ATLAS_MINI_H_DIR="$(pwd)/atlas-mini-h"
 ```bash
 # End-to-end from a raw uint8 [0..255] 3D CT cube -> separated 3D labels + standard .tifxyz pages
 vesuvius-separate-layers --ct ct_cube_128.tif \
-    --checkpoint atlas_aff18_flagship.safetensors --atlas-dir ./atlas-mini-h \
+    --checkpoint ./weights/atlas_aff18_flagship.safetensors --atlas-dir ./atlas-mini-h \
     --export-tifxyz --voxel-um 9.032 --out-dir ./sep_out
 
 # Or CPU-only from precomputed (band, aff18) arrays from any compatible affinity model
@@ -75,13 +79,15 @@ vesuvius-unroll-sheets --labels ./sep_out/labels_3d.tif --voxel-um 9.032 --out-d
 
 ```python
 import tifffile
+from huggingface_hub import hf_hub_download
 from vesuvius_surface_toolkit import (
     LayerSeparatorConfig, UnrollConfig, export_labels_to_tifxyz, load_atlas_aff18,
     load_layer_separator_3d, predict_cube, render_layer_overlay_rgb,
     resolve_layer_separator_lib, separate_layers_3d,
 )
 
-model = load_atlas_aff18("atlas_aff18_flagship.safetensors", atlas_dir="./atlas-mini-h")
+ckpt = hf_hub_download("larlyssa/vesuvius-atlas-aff18", "atlas_aff18_flagship.safetensors")
+model = load_atlas_aff18(ckpt, atlas_dir="./atlas-mini-h")
 ct_u8 = tifffile.imread("ct_cube_128.tif")  # raw uint8 [0..255] (NOT [0..1] float)
 band_prob, norm_3d, aff18_prob, off_3d = predict_cube(model, ct_u8)
 

@@ -29,6 +29,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "load_ink_map": (".ink_diff", "load_ink_map"),
     "load_layer_separator_3d": (".layer_separator_3d", "load_layer_separator_3d"),
     "predict_cube": (".models.atlas_plus", "predict_cube"),
+    "predict_volume_tiled": (".models.atlas_plus", "predict_volume_tiled"),
     "render_ink_diff_rgb": (".ink_diff", "render_ink_diff_rgb"),
     "render_layer_overlay_rgb": (".layer_separator_3d", "render_layer_overlay_rgb"),
     "resolve_layer_separator_lib": (".layer_separator_3d", "resolve_layer_separator_lib"),

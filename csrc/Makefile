@@ -3,7 +3,7 @@
 
 CXX ?= g++
 PORTABLE ?= 0
-SRC ?= $(if $(wildcard layer_separator_3d.cpp),layer_separator_3d.cpp,../vesuvius_p2/mutex3d_core.cpp)
+SRC ?= layer_separator_3d.cpp
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)

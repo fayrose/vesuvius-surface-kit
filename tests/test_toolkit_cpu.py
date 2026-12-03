@@ -764,3 +764,207 @@ def test_adversarial_blind_spots_airgaps_unroller_atlas_and_ink_diff(tmp_path: P
     pt_p = tmp_path / "weights.pt"
     pt_p.write_bytes(b"PK\x03\x04dummyzip")
     assert _is_safetensors_file(pt_p, pt_p) is False
+
+
+def test_audit_p0_p1_p2_regressions(tmp_path: Path) -> None:
+    """Regression suite covering every verified P0/P1/P2 finding from external adversarial audit:
+    1. P0-1: load_atlas_aff18 skips 2.6 GB base download when checkpoint carries full backbone weights.
+    2. P0-2: README air-gap Python snippet runs cleanly with CorridorConfig + smooth_dz_slope_limited.
+    3. P0-3 & P1-7: export_repaired_tifxyz exact endpoint-aligned inverse mapping for uv_step=4 & narrow pockets.
+    4. P1-6: smooth_dz_slope_limited does NOT leak across thin 2-px cracks.
+    5. P1-8: UnrollConfig(scroll_center_xy=...) enforces consistent orientation across all 4 quadrants.
+    6. P1-11: predict_volume_tiled runs Hann-blended overlapping tiles with hemisphere-aligned normals.
+    7. P1-12: predict_cube preserves wide int32/uint32 and non-negative int16 > 255 dynamic ranges.
+    8. P2: load_ink_map float outlier (1.6) does not divide map by 255; PR #2686 scale guard uses +-10%.
+    """
+    import tifffile
+    from vesuvius_surface_toolkit import (
+        UnrollConfig,
+        load_atlas_aff18,
+        predict_volume_tiled,
+        smooth_dz_slope_limited,
+        unroll_sheet_isometric,
+    )
+    from vesuvius_surface_toolkit.auto_enhance import export_repaired_tifxyz, upsample_tifxyz_to_native
+    from vesuvius_surface_toolkit.models.atlas_plus import predict_cube
+
+    # 1. P0-1: Full checkpoint skips AtlasMiniH() (2.6 GB DINOvol base download)
+    mock_atlas = tmp_path / "mock_atlas"
+    mock_atlas.mkdir()
+    (mock_atlas / "model.py").write_text(
+        """
+import torch
+from torch import nn
+BACKBONE = {"dummy": True}
+def standardise(ct):
+    return ct.float()
+class _BB(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.blocks = nn.ModuleList([nn.Conv3d(1, 1, 1)])
+    def forward_features(self, x):
+        return {"x_norm_patchtokens": x, "embed_skips": [x, x, x]}
+def build_backbone(cfg):
+    return _BB()
+class Decoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.band = nn.Conv3d(1, 1, 1)
+class AtlasMiniH(nn.Module):
+    def __init__(self, **kw):
+        raise RuntimeError("Should NOT download 2.6 GB base backbone when loading a full checkpoint!")
+""",
+        encoding="utf-8",
+    )
+    # Build a shell via load_base_weights=False, save its exact state_dict, and reload via load_atlas_aff18
+    from vesuvius_surface_toolkit.models.atlas_plus import AtlasMiniHPlus
+
+    m_init = AtlasMiniHPlus(mock_atlas, use_aff=False, use_off=False, load_base_weights=False)
+    ckpt_pt = tmp_path / "full_mock.pt"
+    torch.save(m_init.state_dict(), ckpt_pt)
+    m_loaded = load_atlas_aff18(ckpt_pt, atlas_dir=mock_atlas, device="cpu", use_aff=False, use_off=False, strict=True)
+    assert any(k.startswith("base.backbone.blocks.0.") for k in m_loaded.state_dict())
+
+    # 2. P0-2: README air-gap Python snippet executes cleanly without AttributeError
+    z_ax = np.arange(-8, 9, dtype=np.float32)[:, None, None]
+    band_stack = np.broadcast_to(np.exp(-0.5 * (z_ax / 1.4) ** 2), (17, 32, 32)).astype(np.float32).copy()
+    ct_stack = np.clip(40.0 + 160.0 * band_stack, 0, 255).astype(np.uint8)
+    cfg = CorridorConfig(max_off=8, valley_thr=0.20, voxel_um=7.91, max_slope=0.10)
+    dz_atlas, dz_lo, dz_hi = compute_non_valley_corridor(band_stack, config=cfg)
+    dz_raw, _ = g3_hv_corridor_refine(ct_stack, dz_atlas, dz_lo, dz_hi, config=cfg)
+    dz_final = smooth_dz_slope_limited(dz_raw, config=cfg, vx_per_px=1.0)
+    assert dz_final.shape == (32, 32) and np.isfinite(dz_final).all()
+
+    # 3a. P0-3: export_repaired_tifxyz with uv_step=4 on 100-column grid (zero stretch shift!)
+    src_uv = tmp_path / "uv_step_src.tifxyz"
+    dst_uv = tmp_path / "uv_step_dst.tifxyz"
+    src_uv.mkdir()
+    gx = np.tile(np.arange(100, dtype=np.float32) * 16.0, (10, 1))
+    gy = np.tile((np.arange(10, dtype=np.float32) * 16.0)[:, None], (1, 100))
+    gz = np.full_like(gx, 100.0)
+    tifffile.imwrite(src_uv / "x.tif", gx)
+    tifffile.imwrite(src_uv / "y.tif", gy)
+    tifffile.imwrite(src_uv / "z.tif", gz)
+    tifffile.imwrite(src_uv / "nx.tif", np.zeros_like(gx))
+    tifffile.imwrite(src_uv / "ny.tif", np.zeros_like(gx))
+    tifffile.imwrite(src_uv / "nz.tif", np.ones_like(gx))
+    (src_uv / "meta.json").write_text('{"scale": [0.0625, 0.0625]}', encoding="utf-8")
+    x_sub = gx[::4, ::4]
+    y_sub = gy[::4, ::4]
+    z_sub = gz[::4, ::4]
+    ok_sub = np.ones_like(x_sub, dtype=bool)
+    xn, _, _, _, _, _, _, _ = upsample_tifxyz_to_native(
+        x_sub, y_sub, z_sub, np.zeros_like(x_sub), np.zeros_like(x_sub), np.ones_like(x_sub), ok_sub
+    )
+    export_repaired_tifxyz(src_uv, dst_uv, xn, {"verdict": "TEST"}, uv_step=4)
+    z_out = tifffile.imread(dst_uv / "z.tif")
+    dz_applied = z_out[0] - 100.0
+    assert abs(float(dz_applied[96]) - 1536.0) < 0.05, f"uv_step=4 node 96 shifted: {dz_applied[96]}"
+    assert abs(float(dz_applied[50]) - 800.0) < 0.05, f"uv_step=4 node 50 shifted: {dz_applied[50]}"
+
+    # 3b. P1-7: 17x17 grid at 16 vx -> narrow 7-px pocket centered on node 8 preserves full dz=8, linear ramp zero edge shift
+    src_np = tmp_path / "narrow_src.tifxyz"
+    dst_np = tmp_path / "narrow_dst.tifxyz"
+    src_np.mkdir()
+    gx17, gy17 = np.meshgrid(np.arange(17, dtype=np.float32) * 16.0, np.arange(17, dtype=np.float32) * 16.0)
+    gz17 = np.full_like(gx17, 100.0)
+    tifffile.imwrite(src_np / "x.tif", gx17)
+    tifffile.imwrite(src_np / "y.tif", gy17)
+    tifffile.imwrite(src_np / "z.tif", gz17)
+    tifffile.imwrite(src_np / "nx.tif", np.zeros_like(gx17))
+    tifffile.imwrite(src_np / "ny.tif", np.zeros_like(gx17))
+    tifffile.imwrite(src_np / "nz.tif", np.ones_like(gx17))
+    (src_np / "meta.json").write_text('{"scale": [0.0625, 0.0625]}', encoding="utf-8")
+    dz_nat = np.zeros((257, 257), dtype=np.float32)
+    dz_nat[125:132, 125:132] = 8.0  # 7x7 px pocket centered on node (8, 8) -> native (128, 128)
+    export_repaired_tifxyz(src_np, dst_np, dz_nat, {"verdict": "TEST"})
+    z_np = tifffile.imread(dst_np / "z.tif")
+    assert abs(float(z_np[8, 8] - 100.0) - 8.0) < 1e-4, f"Narrow pocket halved: {z_np[8, 8] - 100.0}"
+    ramp_nat = np.broadcast_to(np.arange(257, dtype=np.float32)[None, :], (257, 257)).copy()
+    dst_rmp = tmp_path / "ramp_dst.tifxyz"
+    export_repaired_tifxyz(src_np, dst_rmp, ramp_nat, {"verdict": "TEST"})
+    z_rmp = tifffile.imread(dst_rmp / "z.tif")
+    assert abs(float(z_rmp[0, 0] - 100.0) - 0.0) < 1e-4 and abs(float(z_rmp[0, 16] - 100.0) - 256.0) < 1e-4
+
+    # 4. P1-6: smooth_dz_slope_limited must NOT leak across a 2-px invalid crack
+    dz_crack = np.zeros((64, 64), dtype=np.float32)
+    dz_crack[:, 33:] = 8.0
+    v_crack = np.ones((64, 64), dtype=bool)
+    v_crack[:, 31:33] = False  # 2-px invalid column separating 0 and 8 plateaus
+    sm_crack = smooth_dz_slope_limited(dz_crack, valid=v_crack, max_slope=0.10, vx_per_px=1.0, n_iters=40)
+    assert float(np.abs(sm_crack[:, :31]).max()) == 0.0, f"Crack leaked left: {np.abs(sm_crack[:, :31]).max()}"
+    assert float(np.abs(sm_crack[:, 33:] - 8.0).max()) == 0.0, f"Crack leaked right: {np.abs(sm_crack[:, 33:] - 8.0).max()}"
+
+    # 5. P1-8: scroll_center_xy enforces consistent outward normal across all 4 circular quadrants
+    cx, cy, rad = 100.0, 100.0, 50.0
+    quad_dots = []
+    for th0, th1 in [(0.2, 1.3), (1.8, 2.9), (3.4, 4.5), (5.0, 6.1)]:
+        ths = np.linspace(th0, th1, 60, dtype=np.float32)
+        arc = np.column_stack([cx + rad * np.cos(ths), cy + rad * np.sin(ths)]).astype(np.float32)
+        curves = {k: [arc] for k in range(10)}
+        xn_q, yn_q, zn_q, vn_q, _ = unroll_sheet_isometric(
+            curves, 10, config=UnrollConfig(min_slices=4, min_arc_um=50.0, scroll_center_xy=(cx, cy))
+        )
+        mid_r, mid_c = xn_q.shape[0] // 2, xn_q.shape[1] // 2
+        du = np.array([xn_q[mid_r, mid_c + 1] - xn_q[mid_r, mid_c], yn_q[mid_r, mid_c + 1] - yn_q[mid_r, mid_c], zn_q[mid_r, mid_c + 1] - zn_q[mid_r, mid_c]])
+        dv = np.array([xn_q[mid_r + 1, mid_c] - xn_q[mid_r, mid_c], yn_q[mid_r + 1, mid_c] - yn_q[mid_r, mid_c], zn_q[mid_r + 1, mid_c] - zn_q[mid_r, mid_c]])
+        outward = np.array([xn_q[mid_r, mid_c] - cx, yn_q[mid_r, mid_c] - cy, 0.0])
+        outward /= np.linalg.norm(outward)
+        quad_dots.append(float(np.dot(np.cross(du, dv), outward)))
+    assert all(d > 0.5 for d in quad_dots), f"Quadrant mirror flip detected: {quad_dots}"
+
+    # 6 & 7. P1-11 & P1-12: predict_volume_tiled + wide integer CT dynamic range preservation
+    seen_ranges: list[tuple[float, float]] = []
+
+    class _TileDummy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.zeros(1))
+            self.calls = 0
+
+        def forward(self, x):
+            self.calls += 1
+            seen_ranges.append((float(x.min().item()), float(x.max().item())))
+            b, _, z, h, w = x.shape
+            band = torch.zeros((b, 1, z, h, w), dtype=torch.float32)
+            # Flip normal sign on odd calls to verify hemisphere-aligned blending never cancels!
+            sign = 1.0 if (self.calls % 2 == 1) else -1.0
+            norm = torch.zeros((b, 3, z, h, w), dtype=torch.float32)
+            norm[:, 2] = sign
+            aff = torch.zeros((b, 18, z, h, w), dtype=torch.float32)
+            off = torch.zeros((b, 3, z, h, w), dtype=torch.float32)
+            return band, norm, aff, off
+
+    td = _TileDummy()
+    # int32 carrying uint16 range [100..40000] must NOT clip to 255
+    vol_i32 = np.linspace(100, 40000, 8 * 8 * 8, dtype=np.int32).reshape(8, 8, 8)
+    predict_cube(td, vol_i32, amp=False)
+    assert seen_ranges[-1][1] > 39000.0, f"int32 clipped: {seen_ranges[-1]}"
+    # non-negative int16 with max=300 must NOT crush to max=2
+    vol_i16 = np.linspace(0, 300, 8 * 8 * 8, dtype=np.int16).reshape(8, 8, 8)
+    predict_cube(td, vol_i16, amp=False)
+    assert seen_ranges[-1][1] > 290.0, f"int16 max=300 crushed: {seen_ranges[-1]}"
+
+    # Tiled inference across 24x24x24 with tile_size=16, stride=8
+    td.calls = 0
+    bp, nm, af, of = predict_volume_tiled(td, np.full((24, 24, 24), 120, dtype=np.uint8), tile_size=16, stride=8, amp=False)
+    assert td.calls == 8 and bp.shape == (24, 24, 24) and af is not None and af.shape == (18, 24, 24, 24)
+    assert float(np.abs(nm[2]).min()) > 0.99, "Hemisphere normal cancellation in predict_volume_tiled!"
+
+    # 8. P2: load_ink_map single 1.6 float outlier does not divide map by 255; PR #2686 uses +-10%
+    f_out = tmp_path / "ink_outlier.npy"
+    arr_out = np.full((32, 32), 0.75, dtype=np.float32)
+    arr_out[0, 0] = 1.6
+    np.save(f_out, arr_out)
+    loaded_out = load_ink_map(f_out)
+    assert float(np.median(loaded_out)) == pytest.approx(0.75, abs=1e-4)
+
+    # 12% scale mismatch must fail default +-10% PR #2686 guard
+    bad_sc = tmp_path / "scale12.tifxyz"
+    bad_sc.mkdir()
+    gx_s, gy_s = np.meshgrid(np.arange(8, dtype=np.float32) * 11.2, np.arange(8, dtype=np.float32) * 11.2)
+    tifffile.imwrite(bad_sc / "x.tif", gx_s)
+    tifffile.imwrite(bad_sc / "y.tif", gy_s)
+    tifffile.imwrite(bad_sc / "z.tif", np.full_like(gx_s, 10.0))
+    (bad_sc / "meta.json").write_text('{"scale": [0.1, 0.1]}', encoding="utf-8")
+    assert check_pr2686_scale_guard(bad_sc)["pr2686_pass"] is False

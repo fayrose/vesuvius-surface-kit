@@ -83,9 +83,10 @@ def _to_uint8_ct(sub: np.ndarray) -> np.ndarray:
         sf = sub.astype(np.float32)
         if float(sf.min()) < 0.0:
             sf = (sf + 32768.0) * (255.0 / 65535.0)
-        elif float(sf.max()) > 255.0:
-            sf = sf * (255.0 / 32767.0)
-        return np.rint(sf).clip(0.0, 255.0).astype(np.uint8)
+            return np.rint(sf).clip(0.0, 255.0).astype(np.uint8)
+        if float(sf.max()) <= 255.0:
+            return np.rint(sf).clip(0.0, 255.0).astype(np.uint8)
+        return sf
     return sub.astype(np.float32)
 
 
@@ -460,13 +461,32 @@ def _load_atlas_module(atlas_dir: Path):
     return mod
 
 
-def build_atlas_plus(atlas_mod, use_aff: bool = True, use_off: bool = True) -> nn.Module:
+def build_atlas_plus(
+    atlas_mod,
+    use_aff: bool = True,
+    use_off: bool = True,
+    load_base_weights: bool = True,
+) -> nn.Module:
     """Build AtlasMiniHPlus matching Atlas-Aff18 checkpoint state_dict keys."""
+
+    class _BaseShell(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.backbone = atlas_mod.build_backbone(dict(atlas_mod.BACKBONE, grad_checkpointing=False))
+            self.backbone.return_embed_skips = True
+            self.backbone.embed_skip_grid_start = 0
+            self.decoder = atlas_mod.Decoder()
 
     class AtlasMiniHPlus(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.base = atlas_mod.AtlasMiniH(grad_checkpointing=False)
+            can_skip_base = (
+                not load_base_weights
+                and hasattr(atlas_mod, "build_backbone")
+                and hasattr(atlas_mod, "BACKBONE")
+                and hasattr(atlas_mod, "Decoder")
+            )
+            self.base = _BaseShell() if can_skip_base else atlas_mod.AtlasMiniH(grad_checkpointing=False)
             self.use_aff = use_aff
             self.use_off = use_off
             c0 = 32
@@ -538,8 +558,8 @@ def ensure_uint8_ct_scale(ct):
     return ct
 
 
-def check_pr2686_scale_guard(tdir: Path) -> dict:
-    """PR #2686 Guard: compare meta.json declared scale against actual median 3D mesh edge spacing."""
+def check_pr2686_scale_guard(tdir: Path, *, tol: float = 0.10) -> dict:
+    """PR #2686 Guard: compare meta.json declared scale against actual median 3D mesh edge spacing (default +-10%)."""
     tdir = Path(tdir)
     meta_p = tdir / "meta.json"
     meta: dict = {}
@@ -586,7 +606,8 @@ def check_pr2686_scale_guard(tdir: Path) -> dict:
     decl_u, decl_v = 1.0 / su, 1.0 / sv
     ratio_u = med_u / max(decl_u, 1e-6)
     ratio_v = med_v / max(decl_v, 1e-6)
-    ok_scale = (0.85 <= ratio_u <= 1.15) and (0.85 <= ratio_v <= 1.15)
+    tol_f = float(tol)
+    ok_scale = ((1.0 - tol_f) <= ratio_u <= (1.0 + tol_f)) and ((1.0 - tol_f) <= ratio_v <= (1.0 + tol_f))
     return dict(
         declared_step_vx=[round(decl_u, 2), round(decl_v, 2)],
         actual_median_step_vx=[round(med_u, 2), round(med_v, 2)],
@@ -1023,11 +1044,12 @@ def smooth_dz_slope_limited(
     n_iters: int = 40,
     config=None,
 ) -> np.ndarray:
-    """Multi-scale (4x -> 2x -> 1x) anisotropic excess-slope diffusion preventing steep cliffs from shearing 3D ink stacks.
+    """Multi-scale (4x -> 2x -> 1x) soft anisotropic excess-slope diffusion to reduce 3D ink-slab shear.
 
-    Flux is identically zero where `|grad dz| <= max_slope * vx_per_px`, leaving smooth real sheet
-    undulations and tears 100% untouched while rapidly converging across wide air-gap canyons to eliminate
-    3D slab shear and background smudge in downstream ink detectors. Set `max_slope=0.0` to disable.
+    Flux is zero where `|grad dz| <= max_slope * vx_per_px`, leaving gentle sheet undulations untouched while
+    softening steep crater cliffs for 3D ink detectors (not a hard mathematical slope ceiling). Coarse levels
+    require fully valid cells (`den_c > 0.99`) so diffusion never bridges across thin 1-3 px holes/cracks.
+    Set `max_slope=0.0` to disable.
     """
     eff_slope = float(max_slope) if max_slope is not None else (float(config.max_slope) if config is not None else 0.10)
     if not (math.isfinite(eff_slope) and eff_slope >= 0.0):
@@ -1059,12 +1081,15 @@ def smooth_dz_slope_limited(
         hs, ws = max(2, H // scale), max(2, W // scale)
         num_c = cv2.resize(u * wf, (ws, hs), interpolation=cv2.INTER_AREA)
         den_c = cv2.resize(wf, (ws, hs), interpolation=cv2.INTER_AREA)
-        vc = den_c > 0.25
+        # Require fully valid coarse cells so thin 1-3 px cracks/holes never bridge across scales
+        vc = den_c > 0.99
         uc0 = np.where(vc, num_c / np.maximum(den_c, 1e-6), 0.0).astype(np.float32)
         uc1 = _excess_slope_diffuse(uc0, vc, base_thr * float(scale), int(n_iters))
         delta_c = np.where(vc, uc1 - uc0, 0.0).astype(np.float32)
         delta_f = cv2.resize(delta_c, (W, H), interpolation=cv2.INTER_LINEAR)
-        u = np.where(v, u + delta_f, 0.0).astype(np.float32)
+        vc_fine = cv2.resize(vc.astype(np.float32), (W, H), interpolation=cv2.INTER_NEAREST) > 0.5
+        u = np.where(v & vc_fine, u + delta_f, u).astype(np.float32)
+        u = np.where(v, u, 0.0).astype(np.float32)
     return u.astype(np.float32)
 
 
@@ -1143,12 +1168,27 @@ def detect_fiber_tilt_deg(sl: np.ndarray, max_deg: float = 90.0, *, voxel_um: fl
     return round(float(centers[best]), 2)
 
 
-def export_repaired_tifxyz(src_tdir: Path, dst_tdir: Path, dz_grid: np.ndarray, report: dict) -> None:
-    """Apply smooth normal offset `dz_grid` and write a brand-new VC3D-compatible tifxyz (non-destructive)."""
+def export_repaired_tifxyz(
+    src_tdir: Path,
+    dst_tdir: Path,
+    dz_grid: np.ndarray,
+    report: dict,
+    *,
+    uv_step: int = 1,
+) -> None:
+    """Apply smooth normal offset `dz_grid` and write a brand-new VC3D-compatible tifxyz (non-destructive).
+
+    Uses exact endpoint-aligned (`align_corners=True`) inverse sampling matching `upsample_tifxyz_to_native`
+    and `x[::uv_step, ::uv_step]`, so mesh nodes receive the exact native `dz` at their physical UV location
+    with zero half-cell shift, zero narrow-pocket attenuation, and zero `--uv-step > 1` misregistration.
+    """
     src_tdir = Path(src_tdir)
     dst_tdir = Path(dst_tdir)
     if src_tdir.resolve() == dst_tdir.resolve():
         raise ValueError("Refusing in-place overwrite: dst_tdir must be distinct from src_tdir.")
+    step = int(uv_step)
+    if step < 1:
+        raise ValueError(f"uv_step must be >= 1, got {uv_step}")
     dst_tdir.mkdir(parents=True, exist_ok=True)
     x = tifffile.imread(src_tdir / "x.tif").astype(np.float32)
     y = tifffile.imread(src_tdir / "y.tif").astype(np.float32)
@@ -1180,8 +1220,27 @@ def export_repaired_tifxyz(src_tdir: Path, dst_tdir: Path, dz_grid: np.ndarray, 
     else:
         nx, ny, nz = compute_masked_normals(x, y, z, ok)
 
-    interp = cv2.INTER_AREA if (dz_grid.shape[0] > x.shape[0] or dz_grid.shape[1] > x.shape[1]) else cv2.INTER_LINEAR
-    dz_g = cv2.resize(dz_grid.astype(np.float32), (x.shape[1], x.shape[0]), interpolation=interp)
+    dz_f = np.asarray(dz_grid, dtype=np.float32)
+    H_orig, W_orig = x.shape
+    H_nat, W_nat = dz_f.shape
+    if (H_nat, W_nat) == (H_orig, W_orig) and step == 1:
+        dz_g = dz_f
+    else:
+        Hg = len(range(0, H_orig, step))
+        Wg = len(range(0, W_orig, step))
+        if Wg > 1 and W_nat > 1:
+            col_u = np.minimum(np.arange(W_orig, dtype=np.float32) / float(step), float(Wg - 1))
+            mx_1d = col_u * (float(W_nat - 1) / float(Wg - 1))
+        else:
+            mx_1d = np.zeros(W_orig, dtype=np.float32)
+        if Hg > 1 and H_nat > 1:
+            row_v = np.minimum(np.arange(H_orig, dtype=np.float32) / float(step), float(Hg - 1))
+            my_1d = row_v * (float(H_nat - 1) / float(Hg - 1))
+        else:
+            my_1d = np.zeros(H_orig, dtype=np.float32)
+        map_x = np.broadcast_to(mx_1d[None, :], (H_orig, W_orig)).astype(np.float32, copy=True)
+        map_y = np.broadcast_to(my_1d[:, None], (H_orig, W_orig)).astype(np.float32, copy=True)
+        dz_g = cv2.remap(dz_f, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     x_new = np.where(ok, np.maximum(x + dz_g * nx, 0.0), x).astype(np.float32)
     y_new = np.where(ok, np.maximum(y + dz_g * ny, 0.0), y).astype(np.float32)
     z_new = np.where(ok, np.maximum(z + dz_g * nz, 0.0), z).astype(np.float32)
@@ -1345,7 +1404,13 @@ def sparse_surface_atlas_eval(
         if any(k.startswith("base.") for k in sd):
             has_aff = any(k.startswith("aff_head.") for k in sd)
             has_off = any(k.startswith("off_head.") for k in sd)
-            model = build_atlas_plus(atlas_mod, use_aff=has_aff, use_off=has_off).to(dev)
+            has_full_bb = any(k.startswith("base.backbone.blocks.0.") for k in sd)
+            model = build_atlas_plus(
+                atlas_mod,
+                use_aff=has_aff,
+                use_off=has_off,
+                load_base_weights=not has_full_bb,
+            ).to(dev)
             model.load_state_dict(sd, strict=True)
             is_plus = True
         else:
@@ -1365,9 +1430,10 @@ def sparse_surface_atlas_eval(
 
     side = 128
     ct_max_off = max_off + max(0, int(ct_extra_pad))
-    ray_m = max(4, min(ct_max_off, (side - stride_tile) // 2))
+    eff_stride = min(int(stride_tile), max(16, side - 2 * ct_max_off))
+    ray_m = max(4, min(ct_max_off, (side - eff_stride) // 2))
     tiles = collect_sparse_tiles(
-        z_lvl[ok], y_lvl[ok], x_lvl[ok], reader.shape, side=side, stride_tile=stride_tile, ray_margin=ray_m
+        z_lvl[ok], y_lvl[ok], x_lvl[ok], reader.shape, side=side, stride_tile=eff_stride, ray_margin=ray_m
     )
     print(
         f"[AutoEnhancer] Coarse {x_g.shape[0]}x{x_g.shape[1]} -> Native {H}x{W} ({eff_vx_per_px:.2f} vx/px) "
@@ -1534,7 +1600,7 @@ def main() -> None:
         "--atlas-dir",
         type=Path,
         default=Path(os.environ.get("ATLAS_MINI_H_DIR", "third_party/atlas-mini-h")),
-        help="Path to Qualzz20/atlas-mini-h checkout (or set ATLAS_MINI_H_DIR)",
+        help="Path to Qualzz/atlas-mini-h GitHub checkout (or set ATLAS_MINI_H_DIR)",
     )
     ap.add_argument("--cache-dir", type=Path, default=None, help="Optional local Zarr chunk cache directory")
     ap.add_argument("--hf-home", type=str, default="", help="Optional HF_HOME cache directory")
@@ -1554,7 +1620,7 @@ def main() -> None:
         "--max-slope",
         type=float,
         default=0.10,
-        help="Max physical normal-offset slope dz/dx (default 0.10 prevents 3D ink-slab shear smudge; 0 disables)",
+        help="Soft multiscale excess-slope diffusion threshold dz/dx (default 0.10 reduces 3D ink-slab shear; 0 disables)",
     )
     ap.add_argument("--device", type=str, default="cuda", help="PyTorch device (default cuda)")
     ap.add_argument("--check-only", action="store_true", help="Run PR #2686 scale guard only (fast offline check)")
@@ -1705,7 +1771,7 @@ def main() -> None:
 
     if args.fix:
         dz_export = _fill_invalid_nearest(dz_final, valid) * float(ev.get("level_scale", 1.0))
-        export_repaired_tifxyz(args.tifxyz, out_dir / "repaired_tifxyz", dz_export, report)
+        export_repaired_tifxyz(args.tifxyz, out_dir / "repaired_tifxyz", dz_export, report, uv_step=args.uv_step)
         report["repaired_tifxyz"] = str(out_dir / "repaired_tifxyz")
         (out_dir / "same_sheet_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 

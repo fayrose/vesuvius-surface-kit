@@ -143,6 +143,7 @@ class UnrollConfig:
     close_z_slices: int = 2
     top_k: int = 10
     origin_zyx: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    scroll_center_xy: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         _check_pos_finite("voxel_um", self.voxel_um)
@@ -158,6 +159,11 @@ class UnrollConfig:
             raise ValueError(f"close_z_slices must be >= 0, got {self.close_z_slices}")
         if int(self.top_k) < 1:
             raise ValueError(f"top_k must be >= 1, got {self.top_k}")
+        if self.scroll_center_xy is not None:
+            if len(self.scroll_center_xy) != 2 or not all(
+                math.isfinite(float(v)) for v in self.scroll_center_xy
+            ):
+                raise ValueError(f"scroll_center_xy must be a finite (cx, cy) pair, got {self.scroll_center_xy!r}")
         if (
             not isinstance(self.origin_zyx, (tuple, list))
             or len(self.origin_zyx) != 3

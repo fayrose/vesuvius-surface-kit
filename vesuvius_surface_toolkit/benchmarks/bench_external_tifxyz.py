@@ -58,7 +58,8 @@ PUBLIC_SCROLL_PRESETS: dict[str, dict] = {
         "level": "0",
         "voxel_um": 9.362,
         "roi": (9000, 3200, 3200, 128, 512, 512),
-        "in_all11_train": True,
+        "in_atlas15k_scroll": True,
+        "overlaps_atlas15k_train_cubes": False,
     },
     "PHerc0846A_sfold": {
         "zarr": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc0846A/volumes/20250728152254-9.362um-1.2m-113keV-masked.zarr",
@@ -66,14 +67,16 @@ PUBLIC_SCROLL_PRESETS: dict[str, dict] = {
         "voxel_um": 9.362,
         # Public double-180 deg S-fold centered at (X=2862, Y=3665, Z=13166)
         "roi": (13102, 3409, 2542, 128, 512, 640),
-        "in_all11_train": False,
+        "in_atlas15k_scroll": True,
+        "overlaps_atlas15k_train_cubes": False,
     },
     "Scroll1_core": {
         "zarr": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHercParis4/volumes/20260608103018-1.129um-0.2m-78keV-masked.zarr",
         "level": "3",
         "voxel_um": 9.032,
         "roi": (3536, 2560, 2944, 128, 512, 512),
-        "in_all11_train": True,
+        "in_atlas15k_scroll": False,
+        "overlaps_atlas15k_train_cubes": False,
     },
     "PHerc1447_hard": {
         "zarr": "https://vesuvius-challenge-open-data.s3.us-east-1.amazonaws.com/PHerc1447/volumes/20250521151220-8.640um-1.2m-116keV-masked.zarr",
@@ -81,7 +84,8 @@ PUBLIC_SCROLL_PRESETS: dict[str, dict] = {
         "voxel_um": 8.640,
         # Public hard region debated by core unwrapping devs: centered at (X=3432, Y=2112, Z=11101)
         "roi": (11037, 1856, 3176, 128, 512, 512),
-        "in_all11_train": False,
+        "in_atlas15k_scroll": True,
+        "overlaps_atlas15k_train_cubes": False,
     },
 }
 

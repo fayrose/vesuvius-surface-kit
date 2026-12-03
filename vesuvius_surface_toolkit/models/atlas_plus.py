@@ -31,7 +31,7 @@ AFF_OFFSETS: list[tuple[int, int, int]] = [
 
 
 def load_atlas_mini_h_module(atlas_dir: Path):
-    """Load Qualzz20/atlas-mini-h/model.py cleanly without polluting sys.modules['model']."""
+    """Load Qualzz/atlas-mini-h/model.py cleanly without polluting sys.modules['model']."""
     atlas_dir = Path(atlas_dir).expanduser().resolve()
     dinovol_dir = atlas_dir / "villa" / "dinovol"
     if dinovol_dir.is_dir() and str(dinovol_dir) not in sys.path:
@@ -39,13 +39,26 @@ def load_atlas_mini_h_module(atlas_dir: Path):
     model_py = atlas_dir / "model.py"
     if not model_py.is_file():
         raise FileNotFoundError(
-            f"atlas-mini-h/model.py not found at {model_py}. Pass atlas_dir=... (or --atlas-dir) or set ATLAS_MINI_H_DIR."
+            f"atlas-mini-h/model.py not found at {model_py}. "
+            "Clone https://github.com/Qualzz/atlas-mini-h (plus ScrollPrize/villa dinovol) "
+            "and pass atlas_dir=... (or --atlas-dir) or set ATLAS_MINI_H_DIR."
         )
     spec = importlib.util.spec_from_file_location("_atlas_mini_h_model", str(model_py))
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+class _AtlasBaseShell(nn.Module):
+    """Architecture-only mirror of AtlasMiniH (backbone + decoder) that skips the 2.6 GB base download."""
+
+    def __init__(self, atlas_mod, *, grad_checkpointing: bool = False) -> None:
+        super().__init__()
+        self.backbone = atlas_mod.build_backbone(dict(atlas_mod.BACKBONE, grad_checkpointing=grad_checkpointing))
+        self.backbone.return_embed_skips = True
+        self.backbone.embed_skip_grid_start = 0
+        self.decoder = atlas_mod.Decoder()
 
 
 class AtlasMiniHPlus(nn.Module):
@@ -58,10 +71,20 @@ class AtlasMiniHPlus(nn.Module):
         use_aff: bool = True,
         use_off: bool = True,
         grad_checkpointing: bool = False,
+        load_base_weights: bool = True,
     ) -> None:
         super().__init__()
         self._atlas_mod = load_atlas_mini_h_module(atlas_dir)
-        self.base = self._atlas_mod.AtlasMiniH(grad_checkpointing=grad_checkpointing)
+        can_skip_base = (
+            not load_base_weights
+            and hasattr(self._atlas_mod, "build_backbone")
+            and hasattr(self._atlas_mod, "BACKBONE")
+            and hasattr(self._atlas_mod, "Decoder")
+        )
+        if can_skip_base:
+            self.base = _AtlasBaseShell(self._atlas_mod, grad_checkpointing=grad_checkpointing)
+        else:
+            self.base = self._atlas_mod.AtlasMiniH(grad_checkpointing=grad_checkpointing)
         self.use_aff = bool(use_aff)
         self.use_off = bool(use_off)
         c0 = 32
@@ -180,7 +203,8 @@ def load_atlas_aff18(
         if not env_dir:
             raise FileNotFoundError(
                 "atlas_dir not provided and ATLAS_MINI_H_DIR is unset. "
-                "Clone https://huggingface.co/Qualzz20/atlas-mini-h and pass atlas_dir=... or set ATLAS_MINI_H_DIR."
+                "Clone https://github.com/Qualzz/atlas-mini-h (plus ScrollPrize/villa dinovol) "
+                "and pass atlas_dir=... or set ATLAS_MINI_H_DIR."
             )
         atlas_p = Path(env_dir)
     else:
@@ -199,51 +223,49 @@ def load_atlas_aff18(
         else:
             raise ValueError(f"Unsupported checkpoint payload type {type(raw).__name__} at {ckpt_p}")
 
-    # Auto-detect optional heads from checkpoint weights so checkpoints without off_head/aff_head load cleanly
+    # Auto-detect optional heads & full backbone weights (skips the 2.6 GB base DINOvol download when checkpoint is complete)
     has_aff_keys = any(k.startswith("aff_head.") for k in sd)
     has_off_keys = any(k.startswith("off_head.") for k in sd)
+    has_full_backbone = any(k.startswith("base.backbone.blocks.0.") for k in sd)
     eff_use_aff = bool(use_aff) and has_aff_keys if strict else bool(use_aff)
     eff_use_off = bool(use_off) and has_off_keys if strict else bool(use_off)
-    model = AtlasMiniHPlus(atlas_p, use_aff=eff_use_aff, use_off=eff_use_off)
+    model = AtlasMiniHPlus(
+        atlas_p,
+        use_aff=eff_use_aff,
+        use_off=eff_use_off,
+        load_base_weights=not has_full_backbone,
+    )
     model.load_state_dict(sd, strict=bool(strict))
     model.to(dev)
     model.eval()
     return model
 
 
-def predict_cube(
-    model: AtlasMiniHPlus,
-    ct_u8: np.ndarray,
-    *,
-    device: str | torch.device | None = None,
-    amp: bool = True,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Run `Atlas-Aff18` inference on a single `(Z, H, W)` raw `uint8 [0..255]` (or `uint16`, auto-scaled) CT cube.
-
-    Returns:
-        `(band_prob, norm_3d, aff18_prob, off_3d)` as float32 NumPy arrays with shapes
-        `(Z, H, W)`, `(3, Z, H, W)`, `(18, Z, H, W)`, and `(3, Z, H, W)`.
-    """
+def _prepare_ct_for_model(ct_u8: np.ndarray) -> np.ndarray:
+    """Validate and prepare a 3D `(Z, H, W)` CT volume without silently clipping wide integer ranges."""
     arr = np.asarray(ct_u8)
     if arr.ndim != 3:
         raise ValueError(f"Expected 3D (Z, H, W) CT volume, got shape {arr.shape}")
     Z, H, W = arr.shape
     if Z <= 0 or H <= 0 or W <= 0:
         raise ValueError(f"CT volume shape {(Z, H, W)} must be non-empty along all axes.")
-    if (Z % 8 != 0) or (H % 8 != 0) or (W % 8 != 0):
-        raise ValueError(
-            f"CT volume shape {(Z, H, W)} must be divisible by 8 along all axes (e.g. 128x128x128)."
-        )
+    if arr.dtype == np.uint8:
+        return np.ascontiguousarray(arr)
     if arr.dtype.kind == "u" and arr.dtype.itemsize == 2:
-        arr = np.clip(np.rint(arr.astype(np.float32) * (255.0 / 65535.0)), 0.0, 255.0).astype(np.uint8)
-    elif arr.dtype.kind == "i" and arr.dtype.itemsize == 2:
+        return np.ascontiguousarray(
+            np.clip(np.rint(arr.astype(np.float32) * (255.0 / 65535.0)), 0.0, 255.0).astype(np.uint8)
+        )
+    if arr.dtype.kind == "i" and arr.dtype.itemsize == 2:
         arr_f = arr.astype(np.float32)
-        if float(arr_f.min()) < 0.0:
+        mn, mx = float(arr_f.min()), float(arr_f.max())
+        if mn < 0.0:
             arr_f = (arr_f + 32768.0) * (255.0 / 65535.0)
-        elif float(arr_f.max()) > 255.0:
-            arr_f = arr_f * (255.0 / 32767.0)
-        arr = np.clip(np.rint(arr_f), 0.0, 255.0).astype(np.uint8)
-    elif np.issubdtype(arr.dtype, np.floating):
+            return np.ascontiguousarray(np.clip(np.rint(arr_f), 0.0, 255.0).astype(np.uint8))
+        if mx <= 255.0:
+            return np.ascontiguousarray(np.clip(np.rint(arr_f), 0.0, 255.0).astype(np.uint8))
+        # Non-negative int16 with custom range (e.g. max=300): preserve full range as float32 for standardise()
+        return np.ascontiguousarray(arr_f, dtype=np.float32)
+    if np.issubdtype(arr.dtype, np.floating):
         if not np.isfinite(arr).all():
             raise ValueError("CT volume contains NaN or Inf values.")
         mx = float(arr.max())
@@ -253,8 +275,36 @@ def predict_cube(
                 f"Detected normalized float CT input (range=[{mn:.4f}, {mx:.4f}])! Pass raw uint8 [0..255] or float in [0..255] "
                 "because atlas-mini-h standardise() clamps std >= 1.0."
             )
-    elif arr.dtype != np.uint8:
-        arr = np.clip(arr, 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(arr, dtype=np.float32)
+    if arr.dtype.kind in ("i", "u"):
+        mn = int(arr.min())
+        mx = int(arr.max())
+        if 0 <= mn and mx <= 255:
+            return np.ascontiguousarray(arr.astype(np.uint8))
+        # Wide integer CT (e.g. uint16-range stored in int32/uint32): preserve full range as float32 instead of clipping to 255!
+        return np.ascontiguousarray(arr, dtype=np.float32)
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def predict_cube(
+    model: AtlasMiniHPlus,
+    ct_u8: np.ndarray,
+    *,
+    device: str | torch.device | None = None,
+    amp: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Run `Atlas-Aff18` inference on a single `(Z, H, W)` raw `uint8 [0..255]` (or `uint16`/wide-int) CT cube.
+
+    Returns:
+        `(band_prob, norm_3d, aff18_prob, off_3d)` as float32 NumPy arrays with shapes
+        `(Z, H, W)`, `(3, Z, H, W)`, `(18, Z, H, W)`, and `(3, Z, H, W)`.
+    """
+    arr = _prepare_ct_for_model(ct_u8)
+    Z, H, W = arr.shape
+    if (Z % 8 != 0) or (H % 8 != 0) or (W % 8 != 0):
+        raise ValueError(
+            f"CT volume shape {(Z, H, W)} must be divisible by 8 along all axes (e.g. 128x128x128)."
+        )
 
     try:
         model_dev = next(model.parameters()).device
@@ -272,7 +322,7 @@ def predict_cube(
         if dev.index is None and model_dev.index is not None:
             dev = model_dev
 
-    x_np = np.ascontiguousarray(arr) if arr.dtype == np.uint8 else np.ascontiguousarray(arr, dtype=np.float32)
+    x_np = arr if arr.dtype == np.uint8 else np.ascontiguousarray(arr, dtype=np.float32)
     x_t = torch.from_numpy(x_np)[None, None].to(dev)
     use_amp = bool(amp) and dev.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
@@ -294,3 +344,99 @@ def predict_cube(
         if was_training:
             model.train()
     return band_prob, norm_3d, aff18_prob, off_3d
+
+
+def _tile_starts(dim: int, tile: int, stride: int) -> list[int]:
+    if dim <= tile:
+        return [0]
+    starts = list(range(0, dim - tile + 1, stride))
+    if starts[-1] != dim - tile:
+        starts.append(dim - tile)
+    return starts
+
+
+def predict_volume_tiled(
+    model: AtlasMiniHPlus,
+    ct_u8: np.ndarray,
+    *,
+    tile_size: int = 128,
+    stride: int = 96,
+    device: str | torch.device | None = None,
+    amp: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Run Hann-blended overlapping `tile_size^3` `Atlas-Aff18` inference over any `(Z, H, W)` CT volume.
+
+    Matches the model's `128^3` training receptive field and per-tile standardisation even for large ROIs,
+    with hemisphere-aligned normal blending so unsigned normals never cancel across overlapping tiles.
+    """
+    arr = _prepare_ct_for_model(ct_u8)
+    Z, H, W = arr.shape
+    ts = int(tile_size)
+    st = int(stride)
+    if ts <= 0 or (ts % 8 != 0):
+        raise ValueError(f"tile_size must be a positive multiple of 8, got {tile_size}")
+    if st <= 0 or st > ts:
+        raise ValueError(f"stride must be in [1, tile_size={ts}], got {stride}")
+    if Z <= ts and H <= ts and W <= ts and (Z % 8 == 0) and (H % 8 == 0) and (W % 8 == 0):
+        return predict_cube(model, arr, device=device, amp=amp)
+
+    pad_z = max(0, ts - Z) if Z < ts else ((-Z) % 8)
+    pad_y = max(0, ts - H) if H < ts else ((-H) % 8)
+    pad_x = max(0, ts - W) if W < ts else ((-W) % 8)
+    if pad_z or pad_y or pad_x:
+        vol = np.pad(arr, ((0, pad_z), (0, pad_y), (0, pad_x)), mode="edge")
+    else:
+        vol = arr
+    Zp, Hp, Wp = vol.shape
+    tz = min(ts, Zp)
+    ty = min(ts, Hp)
+    tx = min(ts, Wp)
+
+    wz = np.maximum(np.hanning(tz), 0.05).astype(np.float32) if tz > 1 else np.ones(1, dtype=np.float32)
+    wy = np.maximum(np.hanning(ty), 0.05).astype(np.float32) if ty > 1 else np.ones(1, dtype=np.float32)
+    wx = np.maximum(np.hanning(tx), 0.05).astype(np.float32) if tx > 1 else np.ones(1, dtype=np.float32)
+    w3 = wz[:, None, None] * wy[None, :, None] * wx[None, None, :]
+
+    band_acc = np.zeros((Zp, Hp, Wp), dtype=np.float32)
+    norm_acc = np.zeros((3, Zp, Hp, Wp), dtype=np.float32)
+    aff_acc: np.ndarray | None = None
+    off_acc: np.ndarray | None = None
+    w_acc = np.zeros((Zp, Hp, Wp), dtype=np.float32)
+
+    zs = _tile_starts(Zp, tz, st)
+    ys = _tile_starts(Hp, ty, st)
+    xs = _tile_starts(Wp, tx, st)
+
+    for z0 in zs:
+        for y0 in ys:
+            for x0 in xs:
+                tile = vol[z0 : z0 + tz, y0 : y0 + ty, x0 : x0 + tx]
+                bp, nm, af, of = predict_cube(model, tile, device=device, amp=amp)
+                sl = (slice(z0, z0 + tz), slice(y0, y0 + ty), slice(x0, x0 + tx))
+                band_acc[sl] += bp * w3
+                # Hemisphere-align unsigned normals before weighted sum
+                cur_n = norm_acc[(slice(None), *sl)]
+                has_prev = w_acc[sl] > 0.0
+                if has_prev.any():
+                    dot = cur_n[0] * nm[0] + cur_n[1] * nm[1] + cur_n[2] * nm[2]
+                    sign = np.where(has_prev & (dot < 0.0), -1.0, 1.0).astype(np.float32)
+                    nm = nm * sign[None]
+                norm_acc[(slice(None), *sl)] += nm * w3[None]
+                if af is not None:
+                    if aff_acc is None:
+                        aff_acc = np.zeros((af.shape[0], Zp, Hp, Wp), dtype=np.float32)
+                    aff_acc[(slice(None), *sl)] += af * w3[None]
+                if of is not None:
+                    if off_acc is None:
+                        off_acc = np.zeros((of.shape[0], Zp, Hp, Wp), dtype=np.float32)
+                    off_acc[(slice(None), *sl)] += of * w3[None]
+                w_acc[sl] += w3
+
+    inv_w = 1.0 / np.maximum(w_acc, 1e-6)
+    band_out = (band_acc * inv_w)[:Z, :H, :W].astype(np.float32)
+    norm_raw = (norm_acc * inv_w[None])[:, :Z, :H, :W]
+    n_len = np.maximum(np.sqrt((norm_raw**2).sum(axis=0, keepdims=True)), 1e-6)
+    norm_out = (norm_raw / n_len).astype(np.float32)
+    aff_out = (aff_acc * inv_w[None])[:, :Z, :H, :W].astype(np.float32) if aff_acc is not None else None
+    off_out = (off_acc * inv_w[None])[:, :Z, :H, :W].astype(np.float32) if off_acc is not None else None
+    return band_out, norm_out, aff_out, off_out

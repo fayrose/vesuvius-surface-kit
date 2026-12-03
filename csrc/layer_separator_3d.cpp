@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <new>
 #include <unordered_set>
 #include <vector>
 
@@ -65,6 +66,7 @@ extern "C" VSK_EXPORT int mutex_watershed_3d_full(
         !aff_x4 || !aff_y4 || !aff_d1 || !aff_d2) {
         return 0;
     }
+    try {
     const int64_t HW = (int64_t)H * (int64_t)W;
     const int64_t N = (int64_t)Z * HW;
     const int64_t W64 = (int64_t)W;
@@ -272,6 +274,11 @@ extern "C" VSK_EXPORT int mutex_watershed_3d_full(
         std::fflush(stdout);
     }
     return (int)roots.size();
+    } catch (const std::bad_alloc&) {
+        return -1;
+    } catch (...) {
+        return -2;
+    }
 }
 
 // Backwards-compatible extended C ABI (XY repulsion + injectable rep_boost).

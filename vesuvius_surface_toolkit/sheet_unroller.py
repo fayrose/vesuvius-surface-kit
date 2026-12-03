@@ -246,10 +246,19 @@ def unroll_sheet_isometric(
     best_k = max(clean_curves.keys(), key=lambda k: max(_arc_len(f) for f in clean_curves[k]))
     best_frag = max(clean_curves[best_k], key=_arc_len)
     ref_xy = _clean_longest_run(best_frag).copy()
-    span_x = float(ref_xy[-1, 0] - ref_xy[0, 0])
-    span_y = float(ref_xy[-1, 1] - ref_xy[0, 1])
-    if (abs(span_x) >= abs(span_y) and span_x < 0.0) or (abs(span_y) > abs(span_x) and span_y < 0.0):
-        ref_xy = ref_xy[::-1].copy()
+    if cfg.scroll_center_xy is not None and len(ref_xy) >= 2:
+        # Enforce consistent counterclockwise orientation around the scroll umbilicus across all 4 quadrants
+        cx, cy = float(cfg.scroll_center_xy[0]), float(cfg.scroll_center_xy[1])
+        mids = 0.5 * (ref_xy[:-1] + ref_xy[1:])
+        tangents = np.diff(ref_xy, axis=0)
+        signed_area2 = float(((mids[:, 0] - cx) * tangents[:, 1] - (mids[:, 1] - cy) * tangents[:, 0]).sum())
+        if signed_area2 < 0.0:
+            ref_xy = ref_xy[::-1].copy()
+    else:
+        span_x = float(ref_xy[-1, 0] - ref_xy[0, 0])
+        span_y = float(ref_xy[-1, 1] - ref_xy[0, 1])
+        if (abs(span_x) >= abs(span_y) and span_x < 0.0) or (abs(span_y) > abs(span_x) and span_y < 0.0):
+            ref_xy = ref_xy[::-1].copy()
 
     s_ref = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(ref_xy, axis=0), axis=1))])
     total_arc = float(s_ref[-1])

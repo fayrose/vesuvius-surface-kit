@@ -288,6 +288,13 @@ def separate_layers_3d(
         return np.ascontiguousarray(np.clip(np.rint(clean * 255.0), 0.0, 255.0).astype(np.uint8))
 
     b_u8 = _to_u8(band_arr, "band")
+    if band_arr.dtype == np.uint8 and b_u8.size > 0 and int(b_u8.max()) == 1 and band_thr > 1:
+        warnings.warn(
+            f"Received uint8 `band` with max==1 while band_thr={band_thr}; "
+            "all voxels will be treated as background. Pass float [0, 1] probabilities or uint8 [0, 255] values.",
+            UserWarning,
+            stacklevel=2,
+        )
     a_u8 = _to_u8(aff_arr, "aff18")
     n_ch = a_u8.shape[0]
     if n_ch < 10:
@@ -358,6 +365,10 @@ def separate_layers_3d(
                 out.ctypes.data_as(i32p),
             )
         )
+        if n_comp == -1:
+            raise MemoryError(f"C++ layer_separator_3d ran out of memory on shape {(Z, H, W)}")
+        if n_comp < 0:
+            raise RuntimeError(f"C++ layer_separator_3d failed with internal error code {n_comp}")
         return out, n_comp
 
     # Fallback for older compiled binaries without mutex_watershed_3d_full
@@ -392,6 +403,10 @@ def separate_layers_3d(
                 out.ctypes.data_as(i32p),
             )
         )
+        if n_comp == -1:
+            raise MemoryError(f"C++ layer_separator_3d ran out of memory on shape {(Z, H, W)}")
+        if n_comp < 0:
+            raise RuntimeError(f"C++ layer_separator_3d failed with internal error code {n_comp}")
         return out, n_comp
 
     if rep_boost != 8:
@@ -695,11 +710,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.ct is not None:
             ct_vol = _load_array_file(args.ct)
     else:
-        from .models.atlas_plus import load_atlas_aff18, predict_cube
+        from .models.atlas_plus import load_atlas_aff18, predict_cube, predict_volume_tiled
 
         ct_vol = _load_array_file(args.ct)
         model = load_atlas_aff18(args.checkpoint, atlas_dir=args.atlas_dir, device=args.device)
-        band, _, aff, off_pred = predict_cube(model, ct_vol, device=args.device)
+        if max(ct_vol.shape) > 128 or any((d % 8) != 0 for d in ct_vol.shape):
+            band, _, aff, off_pred = predict_volume_tiled(model, ct_vol, tile_size=128, stride=96, device=args.device)
+        else:
+            band, _, aff, off_pred = predict_cube(model, ct_vol, device=args.device)
         assert aff is not None
         if cfg.off_div_thr > 0.0:
             off_vol = off_pred

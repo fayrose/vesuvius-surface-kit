@@ -4,6 +4,7 @@
 // vs full-3D XY/Z/diagonal repulsive mutex barriers + optional 3D sheet-center offset divergence):
 // sheets flow around 2D tears in 3D while cleanly separating touching wraps in any 3D orientation!
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +12,12 @@
 #include <memory>
 #include <unordered_set>
 #include <vector>
+
+#ifdef _WIN32
+#define VSK_EXPORT __declspec(dllexport)
+#else
+#define VSK_EXPORT
+#endif
 
 struct Edge {
     int32_t u;
@@ -25,7 +32,7 @@ static inline int32_t uf_find(std::vector<int32_t>& parent, int32_t a) {
     return a;
 }
 
-extern "C" int mutex_watershed_3d_full(
+extern "C" VSK_EXPORT int mutex_watershed_3d_full(
     int Z, int H, int W,
     const uint8_t* band,
     const uint8_t* aff_x1,   // dx=+1 attractive
@@ -268,7 +275,7 @@ extern "C" int mutex_watershed_3d_full(
 }
 
 // Backwards-compatible extended C ABI (XY repulsion + injectable rep_boost).
-extern "C" int mutex_watershed_3d_ex(
+extern "C" VSK_EXPORT int mutex_watershed_3d_ex(
     int Z, int H, int W,
     const uint8_t* band,
     const uint8_t* aff_x1,
@@ -298,7 +305,7 @@ extern "C" int mutex_watershed_3d_ex(
 }
 
 // Backwards-compatible C ABI entry point using the Pareto-optimal default rep_boost = +8.
-extern "C" int mutex_watershed_3d(
+extern "C" VSK_EXPORT int mutex_watershed_3d(
     int Z, int H, int W,
     const uint8_t* band,
     const uint8_t* aff_x1,

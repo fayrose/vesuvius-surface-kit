@@ -25,43 +25,21 @@ from scipy.spatial import cKDTree
 from .config import UnrollConfig
 
 
-def extract_slice_centerline(
-    mask_2d: np.ndarray,
+def _extract_component_centerline(
+    comp: np.ndarray,
     *,
-    min_pixels: int = 16,
     min_points: int = 8,
 ) -> tuple[np.ndarray | None, bool]:
-    """Extract an ordered `(N, 2)` `(x, y)` medial-axis centerline from a 2D sheet mask.
-
-    Finds the topological diameter endpoints of the largest 8-connected component via double BFS,
-    then routes an EDT-weighted shortest path (`cost ~ 1 / dist^2`) between them so the centerline
-    stays dead-center on the true sheet medial axis rather than hugging outer air boundaries.
-    Flags `had_hairpin=True` when significant component mass lies far (`> 4 px`) off the main path
-    (indicating a glued branch/wrap).
-    """
-    m = np.asarray(mask_2d, dtype=bool)
-    if m.ndim != 2:
-        raise ValueError(f"Expected 2D (H, W) mask_2d, got shape {m.shape}")
-    if int(m.sum()) < int(min_pixels):
-        return None, False
-
-    n_cc, cc_lab, stats, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), connectivity=8)
-    if n_cc <= 1:
-        return None, False
-    areas = stats[1:, cv2.CC_STAT_AREA]
-    best_cid = int(np.argmax(areas)) + 1
-    if int(areas[best_cid - 1]) < int(min_pixels):
-        return None, False
-
-    comp = cc_lab == best_cid
-    dist = distance_transform_edt(comp).astype(np.float32)
+    """Extract an ordered `(N, 2)` `(x, y)` medial-axis centerline from a single 8-connected component."""
+    # Pad by 1px False so border-touching sheets compute true medial distance rather than slamming onto y=0 / x=0
+    dist = distance_transform_edt(np.pad(comp, 1, mode="constant", constant_values=False))[1:-1, 1:-1].astype(np.float32)
 
     ys, xs = np.where(comp)
     n_pts = len(ys)
     if n_pts < int(min_points):
         return None, False
 
-    H, W = m.shape
+    H, W = comp.shape
     idx_map = np.full((H, W), -1, dtype=np.int32)
     idx_map[ys, xs] = np.arange(n_pts, dtype=np.int32)
 
@@ -94,11 +72,9 @@ def extract_slice_centerline(
                     q.append(v)
         return far
 
-    # Double BFS finds the two extremal endpoints of the sheet component
     end_a = _bfs_farthest(0)
     end_b = _bfs_farthest(end_a)
 
-    # EDT-weighted Dijkstra between endpoints keeps the centerline dead-center on the true medial axis
     d_vals = dist[ys, xs].astype(np.float64)
     node_pen = 1.0 / (d_vals * d_vals + 1e-3)
     best_cost = [math.inf] * n_pts
@@ -131,8 +107,6 @@ def extract_slice_centerline(
     if len(path) < int(min_points):
         return None, False
 
-    # Branch / glued-wrap detection: check if substantial component mass sits far (> 4 px) off the medial path
-    # (Unlike a global tangent-dot check, this never false-positives on clean curved C-wraps or spirals.)
     path_mask = np.zeros((H, W), dtype=bool)
     path_mask[ys[path], xs[path]] = True
     dist_to_path = distance_transform_edt(~path_mask)
@@ -140,7 +114,6 @@ def extract_slice_centerline(
     had_hairpin = far_frac > 0.15
 
     xy = np.stack([xs[path].astype(np.float32), ys[path].astype(np.float32)], axis=1)
-    # Light 1D Gaussian smoothing along centerline to remove 1-pixel raster staircase jitter
     if len(xy) >= 7:
         k = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float32)
         for c in range(2):
@@ -149,6 +122,59 @@ def extract_slice_centerline(
             xy[:, c] = np.convolve(pad_c, k, mode="valid")
 
     return xy, bool(had_hairpin)
+
+
+def extract_slice_centerlines(
+    mask_2d: np.ndarray,
+    *,
+    min_pixels: int = 16,
+    min_points: int = 8,
+) -> tuple[list[np.ndarray], bool]:
+    """Extract medial-axis centerlines for ALL significant 2D components of a 3D-reunited sheet slice."""
+    m = np.asarray(mask_2d, dtype=bool)
+    if m.ndim != 2:
+        raise ValueError(f"Expected 2D (H, W) mask_2d, got shape {m.shape}")
+    if int(m.sum()) < int(min_pixels):
+        return [], False
+
+    n_cc, cc_lab, stats, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), connectivity=8)
+    if n_cc <= 1:
+        return [], False
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    order = np.argsort(-areas)
+    frags: list[np.ndarray] = []
+    any_hp = False
+    for idx in order.tolist():
+        if int(areas[idx]) < int(min_pixels):
+            break
+        xy, had_hp = _extract_component_centerline(cc_lab == (idx + 1), min_points=min_points)
+        if xy is not None:
+            frags.append(xy)
+            any_hp = any_hp or had_hp
+    return frags, bool(any_hp)
+
+
+def extract_slice_centerline(
+    mask_2d: np.ndarray,
+    *,
+    min_pixels: int = 16,
+    min_points: int = 8,
+) -> tuple[np.ndarray | None, bool]:
+    """Extract an ordered `(N, 2)` `(x, y)` medial-axis centerline from the largest 2D component of `mask_2d`."""
+    m = np.asarray(mask_2d, dtype=bool)
+    if m.ndim != 2:
+        raise ValueError(f"Expected 2D (H, W) mask_2d, got shape {m.shape}")
+    if int(m.sum()) < int(min_pixels):
+        return None, False
+
+    n_cc, cc_lab, stats, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), connectivity=8)
+    if n_cc <= 1:
+        return None, False
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    best_cid = int(np.argmax(areas)) + 1
+    if int(areas[best_cid - 1]) < int(min_pixels):
+        return None, False
+    return _extract_component_centerline(cc_lab == best_cid, min_points=min_points)
 
 
 def unroll_sheet_isometric(
@@ -171,17 +197,24 @@ def unroll_sheet_isometric(
 
     # Pre-filter valid curves (in-range slice key, 2D (N, 2), finite vertices only, len >= 2)
     clean_curves: dict[int, np.ndarray] = {}
+    # Pre-filter valid curves: each slice k holds a list of 1+ (N, 2) fragments (supports 3D-reunited torn slices)
+    clean_curves: dict[int, list[np.ndarray]] = {}
     for k_raw, xy_raw in curves.items():
         k = int(k_raw)
         if not (0 <= k < int(n_z)):
             continue
-        xy = np.asarray(xy_raw, dtype=np.float32)
-        if xy.ndim != 2 or xy.shape[1] != 2 or len(xy) < 2:
-            continue
-        fin = np.isfinite(xy).all(axis=1)
-        if int(fin.sum()) < 2:
-            continue
-        clean_curves[k] = xy[fin]
+        raw_list = xy_raw if isinstance(xy_raw, (list, tuple)) else [xy_raw]
+        frags_k: list[np.ndarray] = []
+        for item in raw_list:
+            xy = np.asarray(item, dtype=np.float32)
+            if xy.ndim != 2 or xy.shape[1] != 2 or len(xy) < 2:
+                continue
+            fin = np.isfinite(xy).all(axis=1)
+            if int(fin.sum()) < 2:
+                continue
+            frags_k.append(xy[fin])
+        if frags_k:
+            clean_curves[k] = frags_k
 
     if len(clean_curves) < cfg.min_slices:
         raise ValueError(f"Need at least min_slices={cfg.min_slices} valid curves, got {len(clean_curves)}")
@@ -210,8 +243,9 @@ def unroll_sheet_isometric(
             return 0.0
         return float(np.linalg.norm(np.diff(sub, axis=0), axis=1).sum())
 
-    best_k = max(clean_curves.keys(), key=lambda k: _arc_len(clean_curves[k]))
-    ref_xy = _clean_longest_run(clean_curves[best_k]).copy()
+    best_k = max(clean_curves.keys(), key=lambda k: max(_arc_len(f) for f in clean_curves[k]))
+    best_frag = max(clean_curves[best_k], key=_arc_len)
+    ref_xy = _clean_longest_run(best_frag).copy()
     span_x = float(ref_xy[-1, 0] - ref_xy[0, 0])
     span_y = float(ref_xy[-1, 1] - ref_xy[0, 1])
     if (abs(span_x) >= abs(span_y) and span_x < 0.0) or (abs(span_y) > abs(span_x) and span_y < 0.0):
@@ -233,74 +267,87 @@ def unroll_sheet_isometric(
     vg = np.zeros((n_z, S_len), dtype=np.float32)
 
     def _project_slice(k: int, cur_xr: np.ndarray, cur_yr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        xy = clean_curves[k]
         ref_tree = cKDTree(np.column_stack([cur_xr, cur_yr]))
-        dists, j_min = ref_tree.query(xy, k=1)
-        near = np.isfinite(dists) & (dists <= max_lat_dist)
-        if int(near.sum()) < 4:
-            return cur_xr, cur_yr
-        xy_n = xy[near]
-        s_pts = j_min[near].astype(np.float32)
-
-        # Determine curve direction from majority step sign (robust to single misprojected tips)
-        diffs = np.diff(s_pts)
-        if int((diffs < 0.0).sum()) > int((diffs > 0.0).sum()):
-            s_pts = s_pts[::-1]
-            xy_n = xy_n[::-1]
-            diffs = np.diff(s_pts)
-
-        # Partition into contiguous locally-monotonic runs (-2.0 <= ds <= max_lat_dist) and keep the longest run
-        best_start, best_end = 0, 1
-        cur_start = 0
-        for idx_p, ds in enumerate(diffs.tolist(), start=1):
-            if ds < -2.0 or ds > max_lat_dist:
-                if idx_p - cur_start > best_end - best_start:
-                    best_start, best_end = cur_start, idx_p
-                cur_start = idx_p
-        if len(s_pts) - cur_start > best_end - best_start:
-            best_start, best_end = cur_start, len(s_pts)
-
-        run_s = s_pts[best_start:best_end]
-        run_xy = xy_n[best_start:best_end]
-        keep = [0]
-        for idx_p in range(1, len(run_s)):
-            if run_s[idx_p] >= run_s[keep[-1]]:
-                keep.append(idx_p)
-        if len(keep) < 4:
-            return cur_xr, cur_yr
-        s_mono = run_s[keep]
-        xy_mono = run_xy[keep]
-
-        # Average coordinates per unique integer arc bin (eliminates arbitrary tie-breaking jitter)
-        s_int = np.rint(s_mono).astype(np.int32)
-        s_uniq, inv = np.unique(s_int, return_inverse=True)
-        if len(s_uniq) < 4:
-            return cur_xr, cur_yr
-        counts = np.bincount(inv).astype(np.float32)
-        x_u = (np.bincount(inv, weights=xy_mono[:, 0]) / counts).astype(np.float32)
-        y_u = (np.bincount(inv, weights=xy_mono[:, 1]) / counts).astype(np.float32)
-
-        s0 = max(0, int(s_uniq[0]))
-        s1 = min(S_len - 1, int(s_uniq[-1]))
-        if s1 <= s0 + 2:
-            return cur_xr, cur_yr
-        s_eval = np.arange(s0, s1 + 1, dtype=np.float32)
-        s_uf = s_uniq.astype(np.float32)
-        pos = np.searchsorted(s_uf, s_eval)
-        pos_l = np.clip(pos - 1, 0, len(s_uf) - 1)
-        pos_r = np.clip(pos, 0, len(s_uf) - 1)
-        gap = np.minimum(np.abs(s_eval - s_uf[pos_l]), np.abs(s_eval - s_uf[pos_r]))
-        ok_s = gap <= float(cfg.max_gap_vx)
-        xi = np.interp(s_eval, s_uf, x_u).astype(np.float32)
-        yi = np.interp(s_eval, s_uf, y_u).astype(np.float32)
-        xg[k, s0 : s1 + 1] = np.where(ok_s, xi, np.nan)
-        yg[k, s0 : s1 + 1] = np.where(ok_s, yi, np.nan)
-        vg[k, s0 : s1 + 1] = ok_s.astype(np.float32)
-
-        # Propagate rolling reference curve along Z so slanted/conical sheets stay within max_lat_dist
         nxt_xr, nxt_yr = cur_xr.copy(), cur_yr.copy()
-        nxt_xr[s0 : s1 + 1] = np.where(ok_s, xi, cur_xr[s0 : s1 + 1])
-        nxt_yr[s0 : s1 + 1] = np.where(ok_s, yi, cur_yr[s0 : s1 + 1])
+        for xy in clean_curves[k]:
+            dists, j_min = ref_tree.query(xy, k=1)
+            near = np.isfinite(dists) & (dists <= max_lat_dist)
+            # Drop points extending past reference endpoints (prevents boundary clamping & cascading stretch wave)
+            if S_len >= 2 and near.any():
+                t0x, t0y = float(cur_xr[1] - cur_xr[0]), float(cur_yr[1] - cur_yr[0])
+                t0n = math.hypot(t0x, t0y)
+                if t0n > 1e-5:
+                    proj0 = ((xy[:, 0] - cur_xr[0]) * t0x + (xy[:, 1] - cur_yr[0]) * t0y) / t0n
+                    near &= ~((j_min == 0) & (proj0 < -0.5))
+                t1x, t1y = float(cur_xr[-1] - cur_xr[-2]), float(cur_yr[-1] - cur_yr[-2])
+                t1n = math.hypot(t1x, t1y)
+                if t1n > 1e-5:
+                    proj1 = ((xy[:, 0] - cur_xr[-1]) * t1x + (xy[:, 1] - cur_yr[-1]) * t1y) / t1n
+                    near &= ~((j_min == S_len - 1) & (proj1 > 0.5))
+            if int(near.sum()) < 4:
+                continue
+            xy_n = xy[near]
+            s_pts = j_min[near].astype(np.float32)
+
+            # Determine curve direction from majority step sign (robust to single misprojected tips)
+            diffs = np.diff(s_pts)
+            if int((diffs < 0.0).sum()) > int((diffs > 0.0).sum()):
+                s_pts = s_pts[::-1]
+                xy_n = xy_n[::-1]
+                diffs = np.diff(s_pts)
+
+            # Partition into contiguous locally-monotonic runs (-2.0 <= ds <= max_lat_dist) and keep the longest run
+            best_start, best_end = 0, 1
+            cur_start = 0
+            for idx_p, ds in enumerate(diffs.tolist(), start=1):
+                if ds < -2.0 or ds > max_lat_dist:
+                    if idx_p - cur_start > best_end - best_start:
+                        best_start, best_end = cur_start, idx_p
+                    cur_start = idx_p
+            if len(s_pts) - cur_start > best_end - best_start:
+                best_start, best_end = cur_start, len(s_pts)
+
+            run_s = s_pts[best_start:best_end]
+            run_xy = xy_n[best_start:best_end]
+            keep = [0]
+            for idx_p in range(1, len(run_s)):
+                if run_s[idx_p] >= run_s[keep[-1]]:
+                    keep.append(idx_p)
+            if len(keep) < 4:
+                continue
+            s_mono = run_s[keep]
+            xy_mono = run_xy[keep]
+
+            # Average coordinates per unique integer arc bin (eliminates arbitrary tie-breaking jitter)
+            s_int = np.rint(s_mono).astype(np.int32)
+            s_uniq, inv = np.unique(s_int, return_inverse=True)
+            if len(s_uniq) < 4:
+                continue
+            counts = np.bincount(inv).astype(np.float32)
+            x_u = (np.bincount(inv, weights=xy_mono[:, 0]) / counts).astype(np.float32)
+            y_u = (np.bincount(inv, weights=xy_mono[:, 1]) / counts).astype(np.float32)
+
+            s0 = max(0, int(s_uniq[0]))
+            s1 = min(S_len - 1, int(s_uniq[-1]))
+            if s1 <= s0 + 2:
+                continue
+            s_eval = np.arange(s0, s1 + 1, dtype=np.float32)
+            s_uf = s_uniq.astype(np.float32)
+            pos = np.searchsorted(s_uf, s_eval)
+            pos_l = np.clip(pos - 1, 0, len(s_uf) - 1)
+            pos_r = np.clip(pos, 0, len(s_uf) - 1)
+            on_sample = s_eval == s_uf[pos_r]
+            gap_span = np.where(on_sample, 0.0, s_uf[pos_r] - s_uf[pos_l])
+            ok_s = gap_span <= float(cfg.max_gap_vx)
+            xi = np.interp(s_eval, s_uf, x_u).astype(np.float32)
+            yi = np.interp(s_eval, s_uf, y_u).astype(np.float32)
+            # Write without clobbering already-projected fragments on this slice
+            write_m = ok_s & (vg[k, s0 : s1 + 1] < 0.5)
+            xg[k, s0 : s1 + 1] = np.where(write_m, xi, xg[k, s0 : s1 + 1])
+            yg[k, s0 : s1 + 1] = np.where(write_m, yi, yg[k, s0 : s1 + 1])
+            vg[k, s0 : s1 + 1] = np.where(write_m, 1.0, vg[k, s0 : s1 + 1])
+            nxt_xr[s0 : s1 + 1] = np.where(write_m, xi, nxt_xr[s0 : s1 + 1])
+            nxt_yr[s0 : s1 + 1] = np.where(write_m, yi, nxt_yr[s0 : s1 + 1])
         return nxt_xr, nxt_yr
 
     # Walk outward from best_k in both Z directions
@@ -342,6 +389,18 @@ def unroll_sheet_isometric(
     _, idx_nn = distance_transform_edt(~v_bool, return_indices=True)
     xf = np.where(v_bool, xg, xg[idx_nn[0], idx_nn[1]]).astype(np.float32)
     yf = np.where(v_bool, yg, yg[idx_nn[0], idx_nn[1]]).astype(np.float32)
+
+    # For interior Z-dropouts closed by MORPH_CLOSE, use 1D linear Z-interpolation along each column
+    # instead of 2D nearest-neighbor copy (prevents vertical cliffs and duplicate-vertex quads)
+    closed_gaps = (vg_clean > 0.5) & (~v_bool)
+    if closed_gaps.any():
+        k_all = np.arange(int(n_z), dtype=np.float32)
+        for s_col in np.where(closed_gaps.any(axis=0))[0].tolist():
+            vk = v_bool[:, s_col]
+            if int(vk.sum()) >= 2:
+                gap_k = closed_gaps[:, s_col]
+                xf[gap_k, s_col] = np.interp(k_all[gap_k], k_all[vk], xg[vk, s_col]).astype(np.float32)
+                yf[gap_k, s_col] = np.interp(k_all[gap_k], k_all[vk], yg[vk, s_col]).astype(np.float32)
 
     # Exact 1D Z-interpolation: x_nat[k * dz_step] == xf[k] + x0 (zero half-pixel phase shift!)
     if dz_step > 1:
@@ -494,15 +553,15 @@ def export_labels_to_tifxyz(
 
     candidates: list[tuple[float, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]] = []
     for sid in cand_ids.tolist():
-        curves: dict[int, np.ndarray] = {}
+        curves: dict[int, list[np.ndarray]] = {}
         hp_slices = 0
         for k in range(Z):
             m2 = lab[k] == sid
             if int(m2.sum()) < 16:
                 continue
-            xy, had_hp = extract_slice_centerline(m2)
-            if xy is not None:
-                curves[k] = xy
+            frags, had_hp = extract_slice_centerlines(m2)
+            if frags:
+                curves[k] = frags
                 hp_slices += int(had_hp)
         if len(curves) < cfg.min_slices:
             continue

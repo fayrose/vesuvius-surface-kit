@@ -116,15 +116,15 @@ def load_ink_map(
     prob = arr.astype(np.float32, copy=False)
     finite = np.isfinite(prob)
 
-    if orig_dtype == np.uint8:
+    if orig_dtype.kind == "u" and orig_dtype.itemsize == 1:
         prob = prob / 255.0
-    elif orig_dtype == np.uint16:
+    elif orig_dtype.kind == "u" and orig_dtype.itemsize == 2:
         prob = prob / 65535.0
     elif orig_dtype != np.bool_:
         if finite.any():
             hi_val = float(prob[finite].max())
             if hi_val > 1.5:
-                prob = prob / (255.0 if hi_val <= 255.0 else 65535.0)
+                prob = prob / (255.0 if hi_val <= 260.0 else 65535.0)
 
     prob = np.clip(np.where(finite, prob, 0.0), 0.0, 1.0)
     if black_on_white:
@@ -136,7 +136,7 @@ def load_ink_map(
 
 
 def _load_binary_mask(path: str | Path) -> np.ndarray:
-    """Load a 2D boolean valid mask from `.npy`/`.tif`/`.png`, supporting both `{0, 1}` and `{0, 255}`/`{0, 65535}`."""
+    """Load a 2D boolean valid mask from `.npy`/`.tif`/`.png`, supporting `{0, 1}`, label masks, and `{0, 255}`/`{0, 65535}`."""
     arr, orig_dtype = _read_raw_2d_image(Path(path))
     if orig_dtype == np.bool_:
         return arr.astype(bool, copy=True)
@@ -147,10 +147,16 @@ def _load_binary_mask(path: str | Path) -> np.ndarray:
     hi_val = float(f[finite].max())
     if hi_val <= 1.0:
         return finite & (f > 0.5 if np.issubdtype(orig_dtype, np.floating) else f > 0.0)
-    if orig_dtype == np.uint8:
-        return finite & (f > 127.5)
-    if orig_dtype == np.uint16:
-        return finite & (f > 32767.5)
+    if orig_dtype.kind == "u" and orig_dtype.itemsize == 1:
+        return finite & (f > 127.5 if hi_val >= 128.0 else f > 0.0)
+    if orig_dtype.kind == "u" and orig_dtype.itemsize == 2:
+        if hi_val >= 32768.0:
+            return finite & (f > 32767.5)
+        if hi_val >= 128.0:
+            return finite & (f > 127.5)
+        return finite & (f > 0.0)
+    if np.issubdtype(orig_dtype, np.integer):
+        return finite & (f > 0.0)
     return finite & (f > 0.5 * hi_val)
 
 

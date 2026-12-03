@@ -609,6 +609,147 @@ def test_fix_airgaps_opposite_wrap_cliff_guard_and_slope_smoothing() -> None:
     # Jagged 10-vx cliff has its max gradient reduced cleanly while respecting valid mask
     valid = np.ones((H, W), dtype=bool)
     valid[:8, :] = False
-    cliff_sm = smooth_dz_slope_limited(cliff, valid=valid, max_slope=0.12, vx_per_px=1.0, n_iters=60)
-    assert float(np.abs(np.diff(cliff_sm[64, :])).max()) < 2.5
+    cliff_sm = smooth_dz_slope_limited(cliff, valid=valid, max_slope=0.10, vx_per_px=1.0, n_iters=40)
+    assert float(np.abs(np.diff(cliff_sm[64, :])).max()) < 0.8
     assert float(np.abs(cliff_sm[:8, :]).max()) == 0.0
+
+
+def test_adversarial_blind_spots_airgaps_unroller_atlas_and_ink_diff(tmp_path: Path) -> None:
+    """Regression suite covering adversarial blind spots missed by narrow synthetic tests:
+    1. Benign single-sheet blister (-3.5 vx) with +1.0 vx on-sheet rim must NOT be falsely vetoed.
+    2. upsample_tifxyz_to_native endpoint alignment (zero duplicated border pixels, exact 1.0 vx/px, NaN-safe).
+    3. export_repaired_tifxyz sign-aligns fallback normals on inward-facing (nz=-1) meshes & clamps >= 0.
+    4. sheet_unroller: no endpoint clamping wave, preserves both halves across 2D interior tear,
+       exact max_gap_vx span, border-touching sheet medial axis, and linear Z-interpolation on close_z_slices.
+    5. predict_cube big-endian >u2 & signed int16 scaling + [-1, 1] float guard; ink_diff uint16 {0, 255} & float overshoot.
+    """
+    import tifffile
+    from vesuvius_surface_toolkit import (
+        UnrollConfig,
+        export_labels_to_tifxyz,
+        extract_slice_centerline,
+        load_ink_map,
+        predict_cube,
+        unroll_sheet_isometric,
+    )
+    from vesuvius_surface_toolkit.auto_enhance import export_repaired_tifxyz, upsample_tifxyz_to_native
+    from vesuvius_surface_toolkit.ink_diff import _load_binary_mask
+
+    # 1. Benign single-sheet blister with +1.0 vx on-sheet rim (P0-2)
+    D, H, W = 17, 128, 128
+    z = np.arange(-8, 9, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((H, W), dtype=np.float32)
+    z_sheet = 1.0 - 4.5 * np.exp(-0.5 * (((yy - 64.0) ** 2 + (xx - 64.0) ** 2) / (14.0**2)))
+    b_blister = (0.90 * np.exp(-0.5 * ((z - z_sheet[None]) / 1.2) ** 2)).astype(np.float32)
+    dz_b, _, _ = compute_non_valley_corridor(b_blister, max_off=8, voxel_um=9.362)
+    assert float(dz_b[64, 64]) <= -2.5, f"Benign single-sheet blister was falsely vetoed: dz={float(dz_b[64, 64]):.2f}"
+
+    # 2. Endpoint-aligned upsample_tifxyz_to_native (P0-3) + NaN hole safety
+    gy, gx = np.indices((17, 17), dtype=np.float32)
+    x_g, y_g, z_g = 100.0 + gx * 16.0, 200.0 + gy * 16.0, np.full_like(gx, 50.0)
+    ok_g = np.ones((17, 17), dtype=bool)
+    x_g[0, 0] = np.nan
+    ok_g[0, 0] = False
+    nx_g, ny_g, nz_g = np.zeros_like(gx), np.zeros_like(gx), np.ones_like(gx)
+    xn, yn, zn, _, _, _, okn, eff = upsample_tifxyz_to_native(x_g, y_g, z_g, nx_g, ny_g, nz_g, ok_g)
+    assert xn.shape == (257, 257) and abs(eff - 1.0) < 1e-4
+    # Interior row 128 must step by exact 1.000 vx/px with zero flat duplicated edge pixels
+    diffs_x = np.diff(xn[128, :])
+    assert float(diffs_x.min()) > 0.99 and float(diffs_x.max()) < 1.01, f"Border clamp/stretch: {diffs_x[:10]}"
+
+    # 3. Inward-facing mesh (nz=-1) with a missing normal vertex must NOT spike in +Z (P0-4)
+    src_dir = tmp_path / "inward_src.tifxyz"
+    dst_dir = tmp_path / "inward_dst.tifxyz"
+    src_dir.mkdir()
+    gx2, gy2 = np.meshgrid(np.arange(16, dtype=np.float32) * 10.0 + 10.0, np.arange(16, dtype=np.float32) * 10.0 + 10.0)
+    z2 = np.full_like(gx2, 500.0)
+    nz2 = np.full_like(gx2, -1.0)
+    nz2[8, 8] = 0.0  # missing normal on valid interior vertex
+    tifffile.imwrite(src_dir / "x.tif", gx2)
+    tifffile.imwrite(src_dir / "y.tif", gy2)
+    tifffile.imwrite(src_dir / "z.tif", z2)
+    tifffile.imwrite(src_dir / "nx.tif", np.zeros_like(gx2))
+    tifffile.imwrite(src_dir / "ny.tif", np.zeros_like(gx2))
+    tifffile.imwrite(src_dir / "nz.tif", nz2)
+    (src_dir / "meta.json").write_text('{"scale": [0.1, 0.1]}', encoding="utf-8")
+    export_repaired_tifxyz(src_dir, dst_dir, np.full((16, 16), 5.0, dtype=np.float32), {"verdict": "TEST"})
+    z_rep = tifffile.imread(dst_dir / "z.tif")
+    assert abs(float(z_rep[8, 8]) - 495.0) < 0.25, f"Inward fallback normal spiked wrong way: z={float(z_rep[8, 8])}"
+
+    # 4a. sheet_unroller: shifting slice past best_k must NOT create cascading stretch wave (P0-1)
+    curves = {}
+    for k in range(10):
+        xs = np.linspace(10.0, 70.0, 61, dtype=np.float32)
+        curves[k] = np.column_stack([xs, np.full_like(xs, 30.0)])
+    for k in range(10, 20):
+        xs = np.linspace(35.0, 90.0, 56, dtype=np.float32)
+        curves[k] = np.column_stack([xs, np.full_like(xs, 30.0)])
+    xn_u, yn_u, zn_u, vn_u, _ = unroll_sheet_isometric(curves, 20, config=UnrollConfig(dz_step=1, min_slices=4))
+    du_u = np.diff(xn_u, axis=1)
+    oku_u = vn_u[:, :-1] & vn_u[:, 1:]
+    assert float(np.abs(du_u[oku_u]).max()) < 2.0, f"Endpoint clamp stretch wave: max du={float(np.abs(du_u[oku_u]).max())}"
+
+    # 4b. sheet_unroller: 3D-reunited sheet with interior 2D tear preserves BOTH halves (P0-2)
+    lab = np.zeros((16, 40, 80), dtype=np.int32)
+    lab[:, 18:22, 6:74] = 1
+    lab[:8, 18:22, 36:44] = 0  # interior 8-px 2D tear on top 8 slices
+    exported = export_labels_to_tifxyz(lab, tmp_path / "tear_out", config=UnrollConfig(dz_step=1, grid_step=1, max_gap_um=40.0))
+    assert len(exported) == 1
+    x_tear = tifffile.imread(Path(exported[0]["tifxyz_dir"]) / "x.tif")
+    # Row 0 (torn slice) must recover BOTH left (<25) and right (>55) halves!
+    row0 = x_tear[0]
+    row0_ok = row0[row0 >= 0.0]
+    assert float(row0_ok.min()) < 15.0 and float(row0_ok.max()) > 60.0, f"Dropped torn half: [{row0_ok.min()}, {row0_ok.max()}]"
+
+    # 4c. sheet_unroller: border-touching sheet at y=0..4 keeps true medial axis ~y=2.0 (P1-8)
+    m_border = np.zeros((32, 64), dtype=bool)
+    m_border[0:5, 8:56] = True
+    xy_b, _ = extract_slice_centerline(m_border)
+    assert xy_b is not None and 1.2 <= float(xy_b[:, 1].mean()) <= 2.8, f"Border sheet slammed onto y=0: {xy_b[:, 1].mean()}"
+
+    # 4d. sheet_unroller: close_z_slices linearly interpolates slanted Z dropouts (P1-6)
+    slanted = {}
+    for k in range(12):
+        if k in (5, 6):
+            continue
+        xs = np.linspace(10.0, 60.0, 51, dtype=np.float32)
+        slanted[k] = np.column_stack([xs, np.full_like(xs, 10.0 + 2.0 * k, dtype=np.float32)])
+    _, yn_s, _, vn_s, _ = unroll_sheet_isometric(slanted, 12, config=UnrollConfig(dz_step=1, close_z_slices=2))
+    assert vn_s[5, 25] and vn_s[6, 25]
+    assert abs(float(yn_s[5, 25]) - 20.0) < 0.5 and abs(float(yn_s[6, 25]) - 22.0) < 0.5
+
+    # 5a. predict_cube: big-endian >u2 & signed int16 scale cleanly (no 255 clip); [-1, 1] float rejected (P0-4)
+    import torch
+
+    seen_means: list[float] = []
+
+    class _PassThroughModel(torch.nn.Module):
+        def forward(self, x):
+            seen_means.append(float(x.float().mean().item()))
+            B, _, Zc, Hc, Wc = x.shape
+            return torch.zeros((B, 1, Zc, Hc, Wc)), torch.zeros((B, 3, Zc, Hc, Wc)), None, None
+
+    dummy = _PassThroughModel()
+    be_u2 = np.full((8, 8, 8), 32768, dtype=">u2")
+    predict_cube(dummy, be_u2, amp=False)
+    assert 125.0 <= seen_means[-1] <= 130.0, f"Big-endian >u2 saturated: {seen_means[-1]}"
+    s16 = np.full((8, 8, 8), 0, dtype=np.int16)
+    s16[0, 0, 0] = -32768
+    s16[0, 0, 1] = 32767
+    predict_cube(dummy, s16, amp=False)
+    assert 125.0 <= seen_means[-1] <= 130.0, f"Signed int16 clipped: {seen_means[-1]}"
+    neg_f = np.linspace(-0.5, 0.5, 8 * 8 * 8, dtype=np.float32).reshape(8, 8, 8)
+    with pytest.raises(ValueError, match="normalized float"):
+        predict_cube(dummy, neg_f, amp=False)
+
+    # 5b. ink_diff: uint16 {0, 255} mask & uint8 label mask {0, 1, 2} & float 255.05 overshoot (P0-5)
+    m_u16 = tmp_path / "mask_u16.npy"
+    np.save(m_u16, np.array([[0, 255], [255, 0]], dtype=np.uint16))
+    assert int(_load_binary_mask(m_u16).sum()) == 2
+    m_lbl = tmp_path / "mask_lbl.npy"
+    np.save(m_lbl, np.array([[0, 1], [2, 3]], dtype=np.uint8))
+    assert int(_load_binary_mask(m_lbl).sum()) == 3
+    f_over = tmp_path / "ink_over.npy"
+    np.save(f_over, np.array([[0.0, 200.0], [255.05, 128.0]], dtype=np.float32))
+    ink_o = load_ink_map(f_over)
+    assert float(ink_o[0, 1]) > 0.75, f"Float [0..255.05] crushed by 65535: {ink_o}"

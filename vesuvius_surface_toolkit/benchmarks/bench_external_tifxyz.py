@@ -451,7 +451,7 @@ def compute_tifxyz_geometry_metrics(tdir: Path, voxel_um: float = 9.362) -> dict
     x = tifffile.imread(tdir / "x.tif").astype(np.float32)
     y = tifffile.imread(tdir / "y.tif").astype(np.float32)
     z = tifffile.imread(tdir / "z.tif").astype(np.float32)
-    ok = np.isfinite(x) & np.isfinite(y) & np.isfinite(z) & (x > 0) & (y > 0) & (z > 0)
+    ok = valid_tifxyz_mask(x, y, z)
     xs_m = np.where(ok, x, 0.0)
     ys_m = np.where(ok, y, 0.0)
     zs_m = np.where(ok, z, 0.0)
@@ -499,7 +499,7 @@ def distance_to_reference_tifxyz(
     rx = tifffile.imread(ref_tdir / "x.tif").astype(np.float32)[::subsample, ::subsample]
     ry = tifffile.imread(ref_tdir / "y.tif").astype(np.float32)[::subsample, ::subsample]
     rz = tifffile.imread(ref_tdir / "z.tif").astype(np.float32)[::subsample, ::subsample]
-    ok = np.isfinite(rx) & np.isfinite(ry) & np.isfinite(rz) & (rx > 0) & (ry > 0) & (rz > 0)
+    ok = valid_tifxyz_mask(rx, ry, rz)
     ref_pts = np.stack([rx[ok], ry[ok], rz[ok]], axis=1)
     if len(ref_pts) == 0 or len(pts_xyz) == 0:
         return {"ref_median_dist_vx": None, "ref_p95_dist_vx": None, "ref_pct_within_4_5vx": None}
@@ -869,6 +869,15 @@ def run_volume_unroll_benchmark(
     vol_raw = reader.read(z0, z0 + Z, y0, y0 + H, x0, x0 + W)
     if vol_raw.dtype.kind == "u" and vol_raw.dtype.itemsize == 2:
         vol = np.rint(vol_raw.astype(np.float32) * (255.0 / 65535.0)).clip(0.0, 255.0).astype(np.uint8)
+    elif vol_raw.dtype.kind == "i" and vol_raw.dtype.itemsize == 2:
+        vf = vol_raw.astype(np.float32)
+        if float(vf.min()) < 0.0:
+            vf = (vf + 32768.0) * (255.0 / 65535.0)
+        elif float(vf.max()) > 255.0:
+            vf = vf * (255.0 / 32767.0)
+        vol = np.ascontiguousarray(np.rint(vf).clip(0.0, 255.0), dtype=np.uint8)
+    elif vol_raw.dtype != np.uint8:
+        vol = np.ascontiguousarray(np.rint(vol_raw.astype(np.float32)).clip(0.0, 255.0), dtype=np.uint8)
     else:
         vol = np.ascontiguousarray(vol_raw, dtype=np.uint8)
     atlas_mod = _load_atlas_module(args.atlas_dir)
@@ -1153,9 +1162,9 @@ def run_volume_unroll_benchmark(
             if a_vx2 > best_area:
                 best_area = a_vx2
                 best_grid_for_manifold = (
-                    grid_xy[:, :, 0] + float(x0),
-                    grid_xy[:, :, 1] + float(y0),
-                    grid_z[:, None].repeat(S, axis=1) + float(z0),
+                    (grid_xy[:, :, 0] + float(x0)) * level_scale,
+                    (grid_xy[:, :, 1] + float(y0)) * level_scale,
+                    (grid_z[:, None].repeat(S, axis=1) + float(z0)) * level_scale,
                 )
                 if scorer is not None:
                     # C3 Fix: Upsample U from ds_nat=2.0 (S cols) to exact 1.0 vx/px (W_nat = (S-1)*2 + 1)!
@@ -1348,10 +1357,13 @@ def main() -> None:
                 for p in (
                     SCRIPT_DIR / "liblayer_separator_3d.so",
                     SCRIPT_DIR / "liblayer_separator_3d.dylib",
+                    SCRIPT_DIR / "liblayer_separator_3d.dll",
                     SCRIPT_DIR.parent.parent / "csrc" / "liblayer_separator_3d.so",
                     SCRIPT_DIR.parent.parent / "csrc" / "liblayer_separator_3d.dylib",
+                    SCRIPT_DIR.parent.parent / "csrc" / "liblayer_separator_3d.dll",
                     Path("csrc/liblayer_separator_3d.so"),
                     Path("csrc/liblayer_separator_3d.dylib"),
+                    Path("csrc/liblayer_separator_3d.dll"),
                 )
                 if p.is_file()
             ),

@@ -42,7 +42,7 @@ class CorridorConfig:
     corridor_half_width_vx: float = 1.5
     rel_rebound_ratio: float = 0.08
     voxel_um: float = 9.362
-    max_slope: float = 0.12
+    max_slope: float = 0.10
 
     def __post_init__(self) -> None:
         if int(self.max_off) < 1:

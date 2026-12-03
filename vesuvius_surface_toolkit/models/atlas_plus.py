@@ -170,7 +170,6 @@ def load_atlas_aff18(
         atlas_p = Path(atlas_dir)
 
     dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = AtlasMiniHPlus(atlas_p, use_aff=use_aff, use_off=use_off)
 
     if ckpt_p.suffix.lower() == ".safetensors":
         from safetensors.torch import load_file as load_safetensors
@@ -183,6 +182,12 @@ def load_atlas_aff18(
         else:
             raise ValueError(f"Unsupported checkpoint payload type {type(raw).__name__} at {ckpt_p}")
 
+    # Auto-detect optional heads from checkpoint weights so checkpoints without off_head/aff_head load cleanly
+    has_aff_keys = any(k.startswith("aff_head.") for k in sd)
+    has_off_keys = any(k.startswith("off_head.") for k in sd)
+    eff_use_aff = bool(use_aff) and has_aff_keys if strict else bool(use_aff)
+    eff_use_off = bool(use_off) and has_off_keys if strict else bool(use_off)
+    model = AtlasMiniHPlus(atlas_p, use_aff=eff_use_aff, use_off=eff_use_off)
     model.load_state_dict(sd, strict=bool(strict))
     model.to(dev)
     model.eval()
@@ -212,16 +217,23 @@ def predict_cube(
         raise ValueError(
             f"CT volume shape {(Z, H, W)} must be divisible by 8 along all axes (e.g. 128x128x128)."
         )
-    if arr.dtype == np.uint16:
+    if arr.dtype.kind == "u" and arr.dtype.itemsize == 2:
         arr = np.clip(np.rint(arr.astype(np.float32) * (255.0 / 65535.0)), 0.0, 255.0).astype(np.uint8)
+    elif arr.dtype.kind == "i" and arr.dtype.itemsize == 2:
+        arr_f = arr.astype(np.float32)
+        if float(arr_f.min()) < 0.0:
+            arr_f = (arr_f + 32768.0) * (255.0 / 65535.0)
+        elif float(arr_f.max()) > 255.0:
+            arr_f = arr_f * (255.0 / 32767.0)
+        arr = np.clip(np.rint(arr_f), 0.0, 255.0).astype(np.uint8)
     elif np.issubdtype(arr.dtype, np.floating):
         if not np.isfinite(arr).all():
             raise ValueError("CT volume contains NaN or Inf values.")
         mx = float(arr.max())
         mn = float(arr.min())
-        if 0.0 <= mn and mx <= 1.0001 and mx > 0.0:
+        if -1.0001 <= mn and mx <= 1.0001 and (mx - mn) > 0.0:
             raise ValueError(
-                f"Detected [0..1] float CT input (max={mx:.4f})! Pass raw uint8 [0..255] or float in [0..255] "
+                f"Detected normalized float CT input (range=[{mn:.4f}, {mx:.4f}])! Pass raw uint8 [0..255] or float in [0..255] "
                 "because atlas-mini-h standardise() clamps std >= 1.0."
             )
     elif arr.dtype != np.uint8:

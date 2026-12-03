@@ -1354,7 +1354,7 @@ def main() -> None:
         default=["herculex", "atlas_mini_h", "atlas_aff18"],
         choices=("herculex", "atlas_mini_h", "atlas_aff18"),
     )
-    ap.add_argument("--atlas-ckpt", dest="atlas_ckpt", type=Path, default=None, help="Path to Atlas-Aff18 flagship checkpoint (.safetensors or .pt)")
+    ap.add_argument("--atlas-ckpt", "--ckpt", dest="atlas_ckpt", type=Path, default=None, help="Path to Atlas-Aff18 flagship checkpoint (.safetensors or .pt)")
     ap.add_argument("--atlas-dir", type=Path, default=Path(os.environ.get("ATLAS_MINI_H_DIR", "third_party/atlas-mini-h")))
     ap.add_argument(
         "--layer-separator-lib",

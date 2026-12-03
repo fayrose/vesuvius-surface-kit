@@ -945,19 +945,28 @@ class AtlasMiniH(nn.Module):
     predict_cube(td, vol_i16, amp=False)
     assert seen_ranges[-1][1] > 290.0, f"int16 max=300 crushed: {seen_ranges[-1]}"
 
-    # Tiled inference across 24x24x24 with tile_size=16, stride=8
+    # Tiled inference across 24x24x24 with tile_size=16, stride=8 (including float32 CT with a dim [0..0.9] tile!)
     td.calls = 0
-    bp, nm, af, of = predict_volume_tiled(td, np.full((24, 24, 24), 120, dtype=np.uint8), tile_size=16, stride=8, amp=False)
+    fvol = np.full((24, 24, 24), 120.0, dtype=np.float32)
+    fvol[:16, :16, :16] = np.linspace(0.0, 0.9, 16 * 16 * 16, dtype=np.float32).reshape(16, 16, 16)
+    bp, nm, af, of = predict_volume_tiled(td, fvol, tile_size=16, stride=8, amp=False)
     assert td.calls == 8 and bp.shape == (24, 24, 24) and af is not None and af.shape == (18, 24, 24, 24)
     assert float(np.abs(nm[2]).min()) > 0.99, "Hemisphere normal cancellation in predict_volume_tiled!"
 
-    # 8. P2: load_ink_map single 1.6 float outlier does not divide map by 255; PR #2686 uses +-10%
+    # 8. P2: load_ink_map single 1.6 float outlier does not divide map by 255, while sparse 0.4% float [0..255] DOES scale!
     f_out = tmp_path / "ink_outlier.npy"
     arr_out = np.full((32, 32), 0.75, dtype=np.float32)
     arr_out[0, 0] = 1.6
     np.save(f_out, arr_out)
     loaded_out = load_ink_map(f_out)
     assert float(np.median(loaded_out)) == pytest.approx(0.75, abs=1e-4)
+
+    f_sparse = tmp_path / "ink_sparse255.npy"
+    arr_sp = np.zeros((32, 32), dtype=np.float32)
+    arr_sp[0, :4] = 200.0  # ~0.4% pixels at 200.0 in [0..255] float map
+    np.save(f_sparse, arr_sp)
+    loaded_sp = load_ink_map(f_sparse)
+    assert float(loaded_sp[0, 0]) == pytest.approx(200.0 / 255.0, abs=1e-3)
 
     # 12% scale mismatch must fail default +-10% PR #2686 guard
     bad_sc = tmp_path / "scale12.tifxyz"

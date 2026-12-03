@@ -123,8 +123,7 @@ def load_ink_map(
     elif orig_dtype != np.bool_:
         if finite.any():
             hi_val = float(prob[finite].max())
-            p995 = float(np.percentile(prob[finite], 99.5))
-            if p995 > 1.5:
+            if hi_val > 2.0:
                 prob = prob / (255.0 if hi_val <= 260.0 else 65535.0)
 
     prob = np.clip(np.where(finite, prob, 0.0), 0.0, 1.0)

@@ -1,11 +1,12 @@
-"""Zero-warp 1:1 isometric 3D sheet unroller and standard `.tifxyz` exporter (MIT License).
+"""Local arc-length cylindrical 3D sheet unroller and standard `.tifxyz` exporter (MIT License).
 
 Converts separated 3D integer sheet labels (`labels_3d(Z, H, W)` from `layer_separator_3d`)
-into flat, non-warped papyrus sheets exported as standard `vc3d` / `ScrollPrize/villa`-compatible
+into local near-cylindrical open-arc papyrus sheets exported as standard `vc3d` / `ScrollPrize/villa`-compatible
 `.tifxyz` folders (`x.tif`, `y.tif`, `z.tif`, `meta.json`).
 
-Scope note: Designed as a clean local-ROI `.tifxyz` exporter bridging `layer_separator_3d`
-directly into `vc3d`, `vc_render_tifxyz`, `Reader V4`, `fix_airgaps`, and `vesuvius-ink-diff`.
+Scope note: Designed for open-arc local scroll ROIs (closed 360-degree rings or steep cones/shear violate
+the single-reference-slice assumption). Pass `UnrollConfig(scroll_center_xy=(cx, cy))` in ROI-local XY
+coordinates when unrolling wraps on opposite sides of an umbilicus for consistent orientation.
 """
 from __future__ import annotations
 
@@ -183,10 +184,10 @@ def unroll_sheet_isometric(
     *,
     config: UnrollConfig | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
-    """Project slicewise `(x, y)` centerlines onto a zero-warp 1:1 physical `(Z, s)` isometric grid.
+    """Project slicewise `(x, y)` centerlines onto a local 1:1 physical `(Z, s)` arc-length grid.
 
-    Every slice is placed at its true physical arc-length coordinate `s` (ds = 1.0 vx, dz = 1.0 vx)
-    relative to the longest reference slice—never rubber-band stretching short or torn slices.
+    Every slice is placed at its arc-length coordinate `s` (ds = 1.0 vx, dz = 1.0 vx) relative to the longest
+    reference slice—avoiding rubber-band stretching on torn slices for open near-cylindrical ROIs.
 
     Returns:
         `(x_nat, y_nat, z_nat, valid_nat, meta)` where arrays have shape `((n_z - 1) * dz_step + 1, S_len)`.

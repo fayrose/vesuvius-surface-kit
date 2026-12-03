@@ -45,6 +45,7 @@ git clone https://github.com/Qualzz/atlas-mini-h ./atlas-mini-h
 git clone --filter=blob:none --sparse https://github.com/ScrollPrize/villa ./atlas-mini-h/villa
 git -C ./atlas-mini-h/villa checkout f05d1c52784fff342df1ce7dd9d35b397fac2e0e
 git -C ./atlas-mini-h/villa sparse-checkout set dinovol
+pip install -r ./atlas-mini-h/requirements.txt
 export ATLAS_MINI_H_DIR="$(pwd)/atlas-mini-h"
 
 # 2. Download pretrained Atlas-Aff18 weights (270 MB, CC BY-NC 4.0) from Hugging Face
@@ -59,7 +60,7 @@ hf download larlyssa/vesuvius-atlas-aff18 atlas_aff18_flagship.safetensors --loc
 - **The problem:** Running standard 3D connected-components on Qual's open-source `AtlasMiniH` surface-band predictions only checks whether a voxel is papyrus. Whenever two crushed wraps touch by even a single voxel, connected components glue them into one blob—swallowing 90%+ of a wrap into its neighbor (leaving thin 5–7% ribbons) or looping into blurred hairpins right over the text. *(Note: the connected-components baseline below is our CC pipeline applied to `AtlasMiniH`'s band/normal outputs, not a tracer published by Qual.)*
 - **Our fix:** `Atlas-Aff18` (`66M` params, same `~2–3 GB` VRAM footprint as `AtlasMiniH`) adds 15 multi-scale 3D repulsive affinities (`2–8` voxels across XY, diagonals, and Z) that push adjacent wraps apart. Our zero-dependency C++17 3D Mutex Watershed solver (`csrc/layer_separator_3d.cpp`) separates a typical `128³` papyrus cube in **`~0.23 s` on CPU**, and `sheet_unroller` exports local arc-length `.tifxyz` pages for open scroll ROIs.
 - **Headline results:**
-  - **Held-out public `ATLAS-15k` cubes (`N=110` test split, zero test peeking):** Sheet accuracy **ARI `0.876 → 0.967`**, total error **VOI `0.226 → 0.087` (2.60× lower)**, glued-sheet merges **`0.207 → 0.015` (13.6× fewer)** (with split error `0.019 → 0.071`).
+  - **Held-out public `ATLAS-15k` cubes (`N=110` test split):** Sheet accuracy **ARI `0.876 → 0.967`**, total error **VOI `0.226 → 0.087` (2.60× lower)**, glued-sheet merges **`0.207 → 0.015` (13.6× fewer)** (with split error `0.019 → 0.071`). *(All 170 cubes are held out from training; Mutex Watershed hyperparameters were locked on `dev60` before touching `N=110`, while 34 of the 110 cubes overlapped the 250-cube validation split used for EMA checkpoint selection during training.)*
   - **Blind wide unrolling on strictly unseen `Scroll 1 / PHercParis4` (`78 keV`, `0` patches in `ATLAS-15k`, `2.77 × 2.31+ cm` pages, zero manual seeds):** **13/13 wraps improved** — unveils crisp upright Ancient Greek (`Ο Υ Τ Ε`, `Η Ι Κ`) with **8×–53× more ink area** vs the CC baseline (mostly from recovering intact pages instead of 5–7% baseline ribbons), up to **11.5× fewer hairpins**, and **0** ink regressions.
   - **Novel ROI on `PHerc0211` (`113 keV`, `0` overlapping training cubes):** **13/14 wraps improved** (up to `49% → 97%` full intact page, `0` hairpins).
 
@@ -77,7 +78,7 @@ vesuvius-separate-layers --ct ct_cube_128.tif \
 
 # Public Zarr ROI -> blind multi-slice 3D unrolling + .tifxyz pages (scroll-scale entry point)
 vesuvius-bench-tifxyz --mode volume-unroll --preset Scroll1_core \
-    --ckpt ./weights/atlas_aff18_flagship.safetensors --atlas-dir ./atlas-mini-h \
+    --atlas-ckpt ./weights/atlas_aff18_flagship.safetensors --atlas-dir ./atlas-mini-h \
     --out-dir ./scroll1_unroll
 
 # Or CPU-only from precomputed (band, aff18) arrays from any compatible affinity model
@@ -130,7 +131,7 @@ exported = export_labels_to_tifxyz(labels_i32, "./tifxyz_sheets", config=UnrollC
 | `Atlas-Aff18 + XY-6 Mutex (val-locked rb=+8)` | `0.9271` | `0.1549` | `0.1245` | `0.0304` | `0.2101` |
 | **`Atlas-Aff18 + Full-3D Long-Range (val-locked rb=-2)`** | **`0.9668`** (+9.1 pts) | **`0.0867`** (**2.60× lower**) | **`0.0152`** (**13.6× fewer**) | `0.0714` | **`0.0977`** (**2.72× lower**) |
 
-*\*Each ablation row uses its own validation-locked `rep_boost` tuned strictly on our 60-cube held-out `ATLAS-15k` validation split before evaluating `N=110`.*
+*\*Each ablation row uses its own `rep_boost` locked on `dev60` before evaluating `N=110`. All 170 cubes are excluded from training; 34 of the 110 cubes overlapped the 250-cube validation set used for EMA checkpoint selection during training.*
 
 #### Real 3D Scroll Unrolling (4 Public Scrolls)
 
@@ -217,6 +218,7 @@ dz_final = smooth_dz_slope_limited(dz_raw, config=cfg, vx_per_px=1.0)
 | **`PHerc0846A-hx5` Intact `B2`** (`1.06×1.06 cm`, `--max-off 12 --max-slope 0`) | `40.7% -> 0.1%` (**407× less**, at hole floor) | `0.773 -> 0.767` (`in-gap 0.711 -> 0.728`) | — | Pure geometric CT surface snap (`99.6%` same-sheet) |
 
 *Metric & limit notes:*
+- `band < 0.20` and `Reader V4` table rows above are measured on the native `1.0 vx/px` surface stack (before resampling onto a coarse `16–20 vx` `.tifxyz` grid).
 - `band < 0.20` measures vertices off `AtlasMiniH`'s `~3 vx` recto surface band (the same model family that drives the snap), which is why every ink claim above is independently scored by frozen third-party **`Reader V4`** (`DomRusso2/reader-v4`).
 - Keep `--max-off` at or below half the local wrap spacing (`--max-off 4..5` in tight multi-wrap cores; default `--max-off 8`, or `12` only in deep single-sided air-gap canyons). The opposite-wrap cliff guard uses a `σ = 350 µm` spatial preference field, so pockets wider than `~0.35 mm` where `--max-off` exceeds half the inter-wrap spacing can still snap onto an adjacent wrap.
 - `--max-slope 0.10` is a soft multiscale excess-slope diffuser (not a hard mathematical slope ceiling); keep it enabled for 3D/multi-slice ink detectors and set `--max-slope 0` for pure geometric surface audits.

@@ -103,9 +103,9 @@ class AtlasMiniHPlus(nn.Module):
                 nn.Conv3d(c0, 3, 1),
             )
 
-    def forward(self, ct: torch.Tensor):
+    def forward(self, ct: torch.Tensor, *, check_input_scale: bool = True):
         """Expects raw uint8/float32 CT in [0..255] (standardise() clamps std >= 1.0)."""
-        if ct.is_floating_point() and ct.numel() > 0:
+        if check_input_scale and ct.is_floating_point() and ct.numel() > 0:
             mx = float(ct.max().item())
             mn = float(ct.min().item())
             if 0.0 <= mn and mx <= 1.0001 and mx > 0.0:
@@ -241,7 +241,7 @@ def load_atlas_aff18(
     return model
 
 
-def _prepare_ct_for_model(ct_u8: np.ndarray) -> np.ndarray:
+def _prepare_ct_for_model(ct_u8: np.ndarray, *, check_float_range: bool = True) -> np.ndarray:
     """Validate and prepare a 3D `(Z, H, W)` CT volume without silently clipping wide integer ranges."""
     arr = np.asarray(ct_u8)
     if arr.ndim != 3:
@@ -268,13 +268,14 @@ def _prepare_ct_for_model(ct_u8: np.ndarray) -> np.ndarray:
     if np.issubdtype(arr.dtype, np.floating):
         if not np.isfinite(arr).all():
             raise ValueError("CT volume contains NaN or Inf values.")
-        mx = float(arr.max())
-        mn = float(arr.min())
-        if -1.0001 <= mn and mx <= 1.0001 and (mx - mn) > 0.0:
-            raise ValueError(
-                f"Detected normalized float CT input (range=[{mn:.4f}, {mx:.4f}])! Pass raw uint8 [0..255] or float in [0..255] "
-                "because atlas-mini-h standardise() clamps std >= 1.0."
-            )
+        if check_float_range:
+            mx = float(arr.max())
+            mn = float(arr.min())
+            if -1.0001 <= mn and mx <= 1.0001 and (mx - mn) > 0.0:
+                raise ValueError(
+                    f"Detected normalized float CT input (range=[{mn:.4f}, {mx:.4f}])! Pass raw uint8 [0..255] or float in [0..255] "
+                    "because atlas-mini-h standardise() clamps std >= 1.0."
+                )
         return np.ascontiguousarray(arr, dtype=np.float32)
     if arr.dtype.kind in ("i", "u"):
         mn = int(arr.min())
@@ -292,6 +293,7 @@ def predict_cube(
     *,
     device: str | torch.device | None = None,
     amp: bool = True,
+    _check_float_range: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Run `Atlas-Aff18` inference on a single `(Z, H, W)` raw `uint8 [0..255]` (or `uint16`/wide-int) CT cube.
 
@@ -299,7 +301,7 @@ def predict_cube(
         `(band_prob, norm_3d, aff18_prob, off_3d)` as float32 NumPy arrays with shapes
         `(Z, H, W)`, `(3, Z, H, W)`, `(18, Z, H, W)`, and `(3, Z, H, W)`.
     """
-    arr = _prepare_ct_for_model(ct_u8)
+    arr = _prepare_ct_for_model(ct_u8, check_float_range=_check_float_range)
     Z, H, W = arr.shape
     if (Z % 8 != 0) or (H % 8 != 0) or (W % 8 != 0):
         raise ValueError(
@@ -330,11 +332,12 @@ def predict_cube(
     model.eval()
     try:
         with torch.inference_mode():
+            fwd_kw = {"check_input_scale": False} if (not _check_float_range and isinstance(model, AtlasMiniHPlus)) else {}
             if use_amp:
                 with torch.autocast("cuda", dtype=amp_dtype):
-                    band_l, norm_t, aff_l, off_t = model(x_t)
+                    band_l, norm_t, aff_l, off_t = model(x_t, **fwd_kw)
             else:
-                band_l, norm_t, aff_l, off_t = model(x_t)
+                band_l, norm_t, aff_l, off_t = model(x_t, **fwd_kw)
 
             band_prob = torch.sigmoid(band_l)[0, 0].float().cpu().numpy()
             norm_3d = norm_t[0].float().cpu().numpy()
@@ -411,7 +414,7 @@ def predict_volume_tiled(
         for y0 in ys:
             for x0 in xs:
                 tile = vol[z0 : z0 + tz, y0 : y0 + ty, x0 : x0 + tx]
-                bp, nm, af, of = predict_cube(model, tile, device=device, amp=amp)
+                bp, nm, af, of = predict_cube(model, tile, device=device, amp=amp, _check_float_range=False)
                 sl = (slice(z0, z0 + tz), slice(y0, y0 + ty), slice(x0, x0 + tx))
                 band_acc[sl] += bp * w3
                 # Hemisphere-align unsigned normals before weighted sum

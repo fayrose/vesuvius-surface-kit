@@ -21,7 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=7.4"]
-hf = ["huggingface-hub>=0.23"]
+hf = ["huggingface-hub>=0.23", "timm>=0.9", "einops>=0.7"]
 
 [project.scripts]
 vesuvius-separate-layers = "vesuvius_surface_toolkit.layer_separator_3d:main"

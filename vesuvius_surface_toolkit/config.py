@@ -132,7 +132,7 @@ class InkDiffConfig:
 
 @dataclass(frozen=True)
 class UnrollConfig:
-    """Configuration for zero-warp isometric 3D sheet unrolling and standard `.tifxyz` export."""
+    """Configuration for local arc-length cylindrical 3D sheet unrolling and standard `.tifxyz` export."""
 
     voxel_um: float = 9.362
     dz_step: int = 1

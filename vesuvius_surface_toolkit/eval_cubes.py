@@ -26,12 +26,12 @@ from .config import LayerSeparatorConfig
 def compute_foreground_ari_voi(gt_nid: np.ndarray, pred_labels: np.ndarray) -> dict[str, float]:
     """Compute CREMI-style foreground Adjusted Rand Index (ARI) and Variation of Information (VOI).
 
-    Evaluated strictly on annotated ground-truth sheet voxels (`gt_nid >= 0`).
+    Evaluated strictly on CREMI foreground voxels `(gt_nid >= 0) & (pred_labels > 0)`.
     Returns dict with:
       - `ari`: Adjusted Rand Index in `[-1, 1]` (higher is better; `1.0` = exact match)
-      - `voi_split`: `H(Pred | GT)` in nats (over-segmentation / fragmentation error; lower is better)
+      - `voi_split`: `H(Pred | GT)` in nats (`np.log`; multiply by `1.4427` for `log2` bits)
       - `voi_merge`: `H(GT | Pred)` in nats (under-segmentation / glued-sheet merge error; lower is better)
-      - `voi_tot`: `voi_split + voi_merge` (total topological error; lower is better)
+      - `voi_tot`: `voi_split + voi_merge` in nats (total topological error; lower is better)
     """
     gt = np.asarray(gt_nid)
     pr = np.asarray(pred_labels)

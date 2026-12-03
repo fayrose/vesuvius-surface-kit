@@ -123,7 +123,7 @@ exported = export_labels_to_tifxyz(labels_i32, "./tifxyz_sheets", config=UnrollC
 1. **Direct Full-3D Cube Segmentation (`vesuvius-separate-layers` / `separate_layers_3d`):** Runs `mutex_watershed_3d_full(Z, H, W, ...)` with all **15 repulsive edges** (6 core XY + 9 extra 3D Z & long-range XY/diagonal channels, `band_thr=90`, `rep_boost=-2`). Volumes larger than `128³` automatically use Hann-blended overlapping `128³` inference (`predict_volume_tiled`).
 2. **Multi-Slice Scroll ROI Unrolling (`vesuvius-bench-tifxyz --mode volume-unroll` / `solve_gasp_average_linkage`):** Runs multi-threaded 2D slicewise `mutex_watershed_3d_full(1, H, W, ...)` every `dz_step=4` slices using **11 XY repulsive edges** (`band_thr=95`, `rep_boost=-2`), then stitches across Z with **Normal-Bundle GASP** (`ch 10` `dz=4` affinities + same-slice normal-ray hard mutex).
 
-#### Held-Out Public `ATLAS-15k` Cubes (Direct Full-3D 15-Edge Mode)
+#### Held-Out Public `ATLAS-15k` Cubes (Direct Full-3D 15-Edge Mode, `log2` bits)
 
 | Method | **Held-Out `N=110` ARI ↑** | **Held-Out `N=110` `VOI_tot` ↓** | **Held-Out `N=110` `VOI_merge` ↓** | **Held-Out `N=110` `VOI_split` ↓** | **Held-Out Dense-40 `VOI_tot` ↓** |
 |---|---:|---:|---:|---:|---:|
@@ -132,6 +132,25 @@ exported = export_labels_to_tifxyz(labels_i32, "./tifxyz_sheets", config=UnrollC
 | **`Atlas-Aff18 + Full-3D Long-Range (val-locked rb=-2)`** | **`0.9668`** (+9.1 pts) | **`0.0867`** (**2.60× lower**) | **`0.0152`** (**13.6× fewer**) | `0.0714` | **`0.0977`** (**2.72× lower**) |
 
 *\*Each ablation row uses its own `rep_boost` locked on `dev60` before evaluating `N=110`. All 170 cubes are excluded from training; 34 of the 110 cubes overlapped the 250-cube validation set used for EMA checkpoint selection during training.*
+
+#### Why Pairwise Affinities? Controlled Ablation vs. Embeddings, `DINOvol` & `lasagna`
+
+Evaluated with `vesuvius-eval-cubes` (`eval_cubes.py`, exact CREMI foreground `(gt >= 0) & (pred > 0)`, **VOI in nats (`np.log`; `1 nat = 1.443 bits`)**) on the same `N=110` held-out public `ATLAS-15k` cubes (`79 PHerc1447 + 18 PHerc0846A + 13 PHerc0211`, calibrated on a separate `dev` split), showing matched foreground coverage (`Cov`):
+
+| Method | FG Cov | `N=110` ARI ↑ | `N=110` VOI (nats) ↓ | `N=110` Merge ↓ | `Dense-40` VOI ↓ |
+|---|---:|---:|---:|---:|---:|
+| `scrollprize/lasagna` (`model_current.pt`, `cos` CC) | `0.36` | `0.804` | `0.289` | `0.251` | `0.363` |
+| `AtlasMiniH` 3D CC (`band_thr=0.50`) | `0.38` | `0.936` | `0.089` | `0.069` | `0.114` |
+| `AtlasMiniH` 3D CC (`band_thr=0.35`) | `0.49` | `0.859` | `0.170` | `0.157` | `0.198` |
+| ↳ `+ scrollprize/lasagna` features + Mutex | `0.49` | `0.859` | `0.170` | `0.157` | `0.198` |
+| ↳ `+ DINOvol /1` skip (zero-shot) + Mutex | `0.49` | `0.861` | `0.168` | `0.155` | `0.193` |
+| ↳ `+ DINOvol /8` ViT (zero-shot) + Mutex | `0.49` | `0.882` | `0.182` | `0.092` | `0.207` |
+| `Atlas-Emb16` (40k views, 16-d learned) + Mutex | `0.49` | `0.960` | `0.081` | `0.023` | `0.102` |
+| **`Atlas-Aff18` (40k views) + Full-3D Mutex** | **`0.49`** | **`0.967`** | **`0.057`** | **`0.016`** | **`0.072`** |
+
+- **Affinities vs. compute-matched learned embeddings (`Atlas-Emb16`, same `AtlasMiniH` backbone + `ATLAS-15k` cubes + `40k` views + EMA):** `Atlas-Aff18` cuts VOI by **`~30%`** on both `N=110` (`0.0567` vs `0.0812`, paired bootstrap 95% CI `[0.0064, 0.0429]`) and `Dense-40` (`0.0717` vs `0.1017`), winning across all 3 test scrolls and both inside (`0.0708` vs `0.1080`) and outside (`0.0504` vs `0.0691`) `val[:250]`. Fine-tuning the surface band alone takes plain 3D CC (`band_thr=0.35`) from `0.170 → 0.130`, and adding 18-ch affinities + Mutex cuts it to `0.057` (`10×` fewer merges than `AtlasMiniH` CC at matched `0.49` coverage).
+- **Zero-shot `lasagna` & `DINOvol`:** `scrollprize/lasagna` predicts periodic `cos(2π·winding)` + normals (shared across parallel adjacent sheets — built for winding fitting rather than splitting touching sheets); zero-shot `DINOvol /8` slightly raised ARI (`0.859 → 0.882`) but added splits on its coarse `/8` grid.
+- **Cross-tile seam consistency:** Shifting a `96³` crop by `32 vx` dropped `Atlas-Emb16`'s raw overlap embedding cosine to `0.37` (`0.45 → 0.37` from step `1,667 → 3,334` as clusters sharpened), confirming per-voxel embeddings rotate across tiles and cannot be directly Hann-blended. Even converting embeddings to affinities per tile first (valid interior offsets in both crops) remained noisier on longer offsets (`0.094` vs `0.062` MAE; `0.049` vs `0.039` overall) than direct `Atlas-Aff18`.
 
 #### Real 3D Scroll Unrolling (4 Public Scrolls)
 

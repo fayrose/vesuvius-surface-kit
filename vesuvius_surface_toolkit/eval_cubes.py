@@ -38,10 +38,10 @@ def compute_foreground_ari_voi(gt_nid: np.ndarray, pred_labels: np.ndarray) -> d
     if gt.shape != pr.shape:
         raise ValueError(f"gt shape {gt.shape} must match pred shape {pr.shape}")
 
-    fg = gt >= 0
+    fg = (gt >= 0) & (pr > 0)
     n = int(fg.sum())
     if n < 2:
-        return {"ari": 1.0, "voi_split": 0.0, "voi_merge": 0.0, "voi_tot": 0.0}
+        return {"ari": 0.0, "voi_split": 0.0, "voi_merge": 0.0, "voi_tot": 0.0}
 
     g = gt[fg].astype(np.int64, copy=False)
     p = pr[fg].astype(np.int64, copy=False)

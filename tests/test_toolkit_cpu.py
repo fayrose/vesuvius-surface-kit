@@ -1039,3 +1039,125 @@ def test_train_aff18_and_eval_cubes_reproducibility(tmp_path: Path) -> None:
     st_p = tmp_path / "trained.safetensors"
     save_safetensors_state({"aff_head.weight": torch.ones(18, 32, 1, 1, 1)}, st_p)
     assert st_p.is_file() and st_p.stat().st_size > 16
+
+
+def test_fix_airgaps_backported_corridor_mask_ckpt_bounds_and_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify corridor-projected smoothing, mask.tif preservation, partial/full ckpt checks, 64^3 OOB guard, and export-faithful audit."""
+    import json
+    from types import SimpleNamespace
+    import tifffile
+    from torch import nn
+    from vesuvius_surface_toolkit import auto_enhance as ae
+
+    # 1. Corridor-projected slope diffusion keeps 100% of initially on-band pixels on-sheet
+    D, H, W = 17, 64, 64
+    max_off = 8
+    z = np.arange(-max_off, max_off + 1, dtype=np.float32)[:, None, None]
+    yy, xx = np.indices((H, W), dtype=np.float32)
+    pocket = (np.abs(yy - 32.0) <= 10.0) & (np.abs(xx - 32.0) <= 10.0)
+    b_stack = np.exp(-0.5 * ((z - np.where(pocket, 4.0, 0.0)[None]) / 1.1) ** 2).astype(np.float32)
+    dz_a, dz_lo, dz_hi = compute_non_valley_corridor(b_stack, max_off=max_off, valley_thr=0.20, vx_per_px=1.0)
+    vol_st = np.clip(20.0 + 200.0 * b_stack, 0, 255).astype(np.uint8)
+    dz_ref, _ = g3_hv_corridor_refine(vol_st, dz_a, dz_lo, dz_hi, max_off=max_off, vx_per_px=1.0)
+    dz_sm = ae.smooth_dz_slope_limited(dz_ref, b_stack.max(axis=0) >= 0.20, max_slope=0.10, vx_per_px=1.0, dz_lo=dz_lo, dz_hi=dz_hi)
+    assert (dz_sm >= dz_lo - 1e-5).all() and (dz_sm <= dz_hi + 1e-5).all()
+    k_sm = np.clip(np.rint(dz_sm + max_off).astype(np.int32), 0, D - 1)
+    y_i, x_i = np.indices((H, W))
+    assert int(((b_stack[max_off] >= 0.20) & (b_stack[k_sm, y_i, x_i] < 0.20)).sum()) == 0
+
+    # 2. mask.tif preservation & vol_bounds_l0 OOB clamping in export_repaired_tifxyz
+    src = tmp_path / "masked_src"
+    dst = tmp_path / "masked_dst"
+    src.mkdir()
+    gy, gx = np.indices((12, 12), dtype=np.float32)
+    z_m = np.full_like(gx, 30.0)
+    z_m[1, 1] = 90.0
+    tifffile.imwrite(src / "x.tif", 10.0 + gx * 4.0)
+    tifffile.imwrite(src / "y.tif", 10.0 + gy * 4.0)
+    tifffile.imwrite(src / "z.tif", z_m)
+    m = np.full((12, 12), 255, dtype=np.uint8)
+    m[:3, :3] = 0
+    tifffile.imwrite(src / "mask.tif", m)
+    (src / "meta.json").write_text('{"scale": [0.25, 0.25]}', encoding="utf-8")
+    ae.export_repaired_tifxyz(src, dst, np.full((12, 12), 4.0, dtype=np.float32), {"verdict": "OK"}, vol_bounds_l0=(63.0, 63.0, 63.0))
+    m_out = tifffile.imread(dst / "mask.tif")
+    z_out = tifffile.imread(dst / "z.tif")
+    assert (m_out[:3, :3] == 0).all() and (m_out[3:, 3:] == 255).all()
+    assert (z_out[:3, :3] == -1.0).all()
+    assert float(z_out[3:, 3:].max()) <= 63.0
+
+    # 3. Partial & full-backbone _load_atlas_checkpoint guards
+    calls = {"n": 0}
+
+    class _BB(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([nn.Linear(2, 2), nn.Linear(2, 2)])
+
+    class _Dec(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.band = nn.Linear(2, 2)
+
+    class _Mini(nn.Module):
+        def __init__(self, grad_checkpointing: bool = False) -> None:
+            super().__init__()
+            calls["n"] += 1
+            self.backbone = _BB()
+            self.decoder = _Dec()
+
+    fmod = SimpleNamespace(BACKBONE={}, build_backbone=lambda cfg: _BB(), Decoder=_Dec, AtlasMiniH=_Mini)
+    ref = _Mini()
+    calls["n"] = 0
+    partial_sd = {k: v + 1.0 for k, v in ref.state_dict().items() if k.startswith("decoder.") or k.startswith("backbone.blocks.1.")}
+    p_part = tmp_path / "part.pt"
+    torch.save(partial_sd, p_part)
+    mod_p, is_p, _ = ae._load_atlas_checkpoint(fmod, str(p_part), torch.device("cpu"))
+    assert not is_p and calls["n"] == 1 and torch.allclose(mod_p.decoder.band.weight, partial_sd["decoder.band.weight"])
+
+    p_miss = tmp_path / "miss.pt"
+    torch.save({k: v for k, v in partial_sd.items() if k != "decoder.band.bias"}, p_miss)
+    with pytest.raises(RuntimeError, match="Missing required non-backbone keys"):
+        ae._load_atlas_checkpoint(fmod, str(p_miss), torch.device("cpu"))
+
+    calls["n"] = 0
+    p_full = tmp_path / "full.pt"
+    torch.save(ref.state_dict(), p_full)
+    ae._load_atlas_checkpoint(fmod, str(p_full), torch.device("cpu"))
+    assert calls["n"] == 0
+
+    # 4. 64^3 Zarr + plane at z=90 fails with FAIL_NO_VOLUME_OVERLAP, exit 2, and does NOT export repaired_tifxyz
+    zdir = tmp_path / "small64.zarr" / "0"
+    zdir.mkdir(parents=True)
+    vol64 = np.full((64, 64, 64), 20, dtype=np.uint8)
+    (zdir / ".zarray").write_text(
+        json.dumps({"chunks": [64, 64, 64], "compressor": None, "dtype": "|u1", "fill_value": 0, "filters": None, "order": "C", "shape": [64, 64, 64], "zarr_format": 2}),
+        encoding="utf-8",
+    )
+    (zdir / "0.0.0").write_bytes(vol64.tobytes())
+    atlas_dir = tmp_path / "stub_atlas"
+    atlas_dir.mkdir()
+    (atlas_dir / "model.py").write_text(
+        "import torch\nfrom torch import nn\nclass AtlasMiniH(nn.Module):\n"
+        "    @classmethod\n    def from_pretrained(cls): return cls()\n"
+        "    def forward(self, ct): return ((ct.float()-100.0)/15.0).unsqueeze(1), torch.zeros((ct.shape[0],3,*ct.shape[1:]))\n",
+        encoding="utf-8",
+    )
+    oob = tmp_path / "oob90"
+    oob.mkdir()
+    gy8, gx8 = np.indices((8, 8), dtype=np.float32)
+    tifffile.imwrite(oob / "x.tif", 10.0 + gx8 * 4.0)
+    tifffile.imwrite(oob / "y.tif", 10.0 + gy8 * 4.0)
+    tifffile.imwrite(oob / "z.tif", np.full_like(gx8, 90.0))
+    (oob / "meta.json").write_text('{"scale": [0.25, 0.25]}', encoding="utf-8")
+    out_oob = tmp_path / "out_oob90"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["vesuvius-fix-airgaps", str(oob), "--zarr", str(tmp_path / "small64.zarr"), "--atlas-dir", str(atlas_dir), "--out-dir", str(out_oob), "--device", "cpu", "--fix"],
+    )
+    with pytest.raises(SystemExit) as ex:
+        ae.main()
+    assert ex.value.code == 2
+    rep_oob = json.loads((out_oob / "same_sheet_report.json").read_text(encoding="utf-8"))
+    assert rep_oob["verdict"] == "FAIL_NO_VOLUME_OVERLAP" and rep_oob["valid_vertex_pct"] == 0.0
+    assert not (out_oob / "repaired_tifxyz").exists()

@@ -32,7 +32,9 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -461,14 +463,15 @@ def _load_atlas_module(atlas_dir: Path):
     return mod
 
 
-def build_atlas_plus(
-    atlas_mod,
-    use_aff: bool = True,
-    use_off: bool = True,
-    load_base_weights: bool = True,
-) -> nn.Module:
-    """Build AtlasMiniHPlus matching Atlas-Aff18 checkpoint state_dict keys."""
+def _can_build_base_shell(atlas_mod) -> bool:
+    return (
+        hasattr(atlas_mod, "build_backbone")
+        and hasattr(atlas_mod, "BACKBONE")
+        and hasattr(atlas_mod, "Decoder")
+    )
 
+
+def _build_atlas_base_shell(atlas_mod) -> nn.Module:
     class _BaseShell(nn.Module):
         def __init__(self) -> None:
             super().__init__()
@@ -477,16 +480,38 @@ def build_atlas_plus(
             self.backbone.embed_skip_grid_start = 0
             self.decoder = atlas_mod.Decoder()
 
+        def forward(self, ct: torch.Tensor):
+            x_in = atlas_mod.standardise(ct)
+            b, _, d, h, w = x_in.shape
+            features = self.backbone.forward_features(x_in)
+            tokens = features["x_norm_patchtokens"].transpose(1, 2).reshape(b, 480, d // 8, h // 8, w // 8)
+            skips = features["embed_skips"][:3]
+            dec = self.decoder
+            x = dec.bottom(dec.tokens(tokens))
+            x = dec.block2(torch.cat((dec.up2(x), dec.skip2(skips[2])), 1))
+            x = dec.block1(torch.cat((dec.up1(x), dec.skip1(skips[1])), 1))
+            x = dec.block0(torch.cat((dec.up0(x), dec.skip0(skips[0]), x_in.to(x.dtype)), 1))
+            x = dec.refine(x)
+            band = dec.band(x).float()
+            norm = F.normalize(dec.normal(x).float(), dim=1, eps=1e-6)
+            return band, norm
+
+    return _BaseShell()
+
+
+def build_atlas_plus(
+    atlas_mod,
+    use_aff: bool = True,
+    use_off: bool = True,
+    load_base_weights: bool = True,
+) -> nn.Module:
+    """Build AtlasMiniHPlus matching Atlas-Aff18 checkpoint state_dict keys."""
+
     class AtlasMiniHPlus(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            can_skip_base = (
-                not load_base_weights
-                and hasattr(atlas_mod, "build_backbone")
-                and hasattr(atlas_mod, "BACKBONE")
-                and hasattr(atlas_mod, "Decoder")
-            )
-            self.base = _BaseShell() if can_skip_base else atlas_mod.AtlasMiniH(grad_checkpointing=False)
+            can_skip_base = (not load_base_weights) and _can_build_base_shell(atlas_mod)
+            self.base = _build_atlas_base_shell(atlas_mod) if can_skip_base else atlas_mod.AtlasMiniH(grad_checkpointing=False)
             self.use_aff = use_aff
             self.use_off = use_off
             c0 = 32
@@ -524,6 +549,91 @@ def build_atlas_plus(
             return band, norm, aff, off
 
     return AtlasMiniHPlus()
+
+
+def _load_atlas_checkpoint(atlas_mod, ckpt_path: str, dev: torch.device) -> tuple[nn.Module, bool, bool]:
+    """Load an AtlasMiniH / AtlasMiniHPlus checkpoint (full-backbone or official partial overlay)."""
+    if not ckpt_path:
+        return atlas_mod.AtlasMiniH.from_pretrained().to(dev).eval(), False, False
+
+    ckp = Path(ckpt_path).expanduser()
+    if not ckp.is_file():
+        raise FileNotFoundError(f"Checkpoint file not found: {ckp}")
+    with open(ckp, "rb") as fh:
+        hdr = fh.read(10)
+    is_st = ckp.suffix.lower() == ".safetensors" or (
+        len(hdr) >= 10 and 2 <= int.from_bytes(hdr[:8], "little") <= 100_000_000 and hdr[8:9] == b"{"
+    )
+    if is_st:
+        from safetensors.torch import load_file
+
+        sd = load_file(str(ckp), device="cpu")
+    else:
+        ck = torch.load(str(ckp), map_location="cpu", weights_only=True)
+        sd = (ck.get("ema") or ck.get("model") or ck.get("state_dict") or ck) if isinstance(ck, dict) else ck
+
+    if not isinstance(sd, dict) or not sd:
+        raise ValueError(f"Checkpoint at {ckp} does not contain a non-empty state_dict.")
+
+    if any(k.startswith("base.") for k in sd):
+        has_aff = any(k.startswith("aff_head.") for k in sd)
+        has_off = any(k.startswith("off_head.") for k in sd)
+        has_full_bb = any(k.startswith("base.backbone.blocks.0.") for k in sd)
+        model = build_atlas_plus(
+            atlas_mod,
+            use_aff=has_aff,
+            use_off=has_off,
+            load_base_weights=not has_full_bb,
+        ).to(dev)
+        if has_full_bb:
+            model.load_state_dict(sd, strict=True)
+        else:
+            incompatible = model.load_state_dict(sd, strict=False)
+            if incompatible.unexpected_keys:
+                raise RuntimeError(
+                    f"Unexpected keys in partial AtlasMiniHPlus checkpoint: {incompatible.unexpected_keys[:8]}"
+                )
+            bad_missing = [k for k in incompatible.missing_keys if not k.startswith("base.backbone.")]
+            if bad_missing:
+                raise RuntimeError(
+                    f"Missing required non-backbone keys in partial AtlasMiniHPlus checkpoint: {bad_missing[:8]}"
+                )
+        return model.eval(), True, has_aff
+
+    has_full_bb = any(k.startswith("backbone.blocks.0.") for k in sd)
+    if has_full_bb and _can_build_base_shell(atlas_mod):
+        model = _build_atlas_base_shell(atlas_mod).to(dev)
+        model.load_state_dict(sd, strict=True)
+    else:
+        model = atlas_mod.AtlasMiniH(grad_checkpointing=False).to(dev)
+        incompatible = model.load_state_dict(sd, strict=False)
+        if incompatible.unexpected_keys:
+            raise RuntimeError(
+                f"Unexpected keys in AtlasMiniH checkpoint: {incompatible.unexpected_keys[:8]}"
+            )
+        bad_missing = [k for k in incompatible.missing_keys if not k.startswith("backbone.")]
+        if bad_missing:
+            raise RuntimeError(
+                f"Missing required non-backbone keys in AtlasMiniH checkpoint: {bad_missing[:8]}"
+            )
+    return model.eval(), False, False
+
+
+def _read_optional_tifxyz_mask(tdir: Path, shape: tuple[int, int]) -> np.ndarray | None:
+    """Read optional `mask.tif` (2D or 3D pages, matching or integer-multiple finer grid) as bool."""
+    mp = Path(tdir) / "mask.tif"
+    if not mp.is_file():
+        return None
+    m = tifffile.imread(mp)
+    if m.ndim == 3:
+        m = m[0]
+    rows, cols = int(shape[0]), int(shape[1])
+    if m.shape == (rows, cols):
+        return m != 0
+    if m.ndim == 2 and rows > 0 and cols > 0 and m.shape[0] % rows == 0 and m.shape[1] % cols == 0:
+        fy, fx = m.shape[0] // rows, m.shape[1] // cols
+        return (m.reshape(rows, fy, cols, fx) != 0).all(axis=(1, 3))
+    raise ValueError(f"mask.tif shape {m.shape} does not match coordinate grid {(rows, cols)}")
 
 
 def ensure_uint8_ct_scale(ct):
@@ -574,6 +684,9 @@ def check_pr2686_scale_guard(tdir: Path, *, tol: float = 0.10) -> dict:
     y = tifffile.imread(tdir / "y.tif").astype(np.float32)
     z = tifffile.imread(tdir / "z.tif").astype(np.float32)
     ok = valid_tifxyz_mask(x, y, z)
+    stored_mask = _read_optional_tifxyz_mask(tdir, x.shape)
+    if stored_mask is not None:
+        ok = ok & stored_mask
     ok_u = ok[:, :-1] & ok[:, 1:]
     ok_v = ok[:-1, :] & ok[1:, :]
     xs = np.where(ok, x, 0.0)
@@ -1016,8 +1129,15 @@ def g3_hv_corridor_refine(
     return dz_final, hv_span
 
 
-def _excess_slope_diffuse(u: np.ndarray, v: np.ndarray, thr: float, n_iters: int) -> np.ndarray:
-    """Explicit 4-neighbor excess-slope diffusion (dt=0.22 <= 0.25 unconditionally stable)."""
+def _excess_slope_diffuse(
+    u: np.ndarray,
+    v: np.ndarray,
+    thr: float,
+    n_iters: int,
+    lo: np.ndarray | None = None,
+    hi: np.ndarray | None = None,
+) -> np.ndarray:
+    """Explicit 4-neighbor excess-slope diffusion (dt=0.22 <= 0.25 unconditionally stable), optionally projected to [lo, hi]."""
     u = u.astype(np.float32, copy=True)
     mr = v[:, :-1] & v[:, 1:]
     md = v[:-1, :] & v[1:, :]
@@ -1031,7 +1151,12 @@ def _excess_slope_diffuse(u: np.ndarray, v: np.ndarray, thr: float, n_iters: int
         div[:, 1:] -= fr
         div[:-1, :] += fd
         div[1:, :] -= fd
-        u = np.where(v, u + 0.22 * div, 0.0)
+        u = u + 0.22 * div
+        if lo is not None:
+            u = np.maximum(u, lo)
+        if hi is not None:
+            u = np.minimum(u, hi)
+        u = np.where(v, u, 0.0)
     return u.astype(np.float32)
 
 
@@ -1043,13 +1168,15 @@ def smooth_dz_slope_limited(
     vx_per_px: float = 1.0,
     n_iters: int = 40,
     config=None,
+    dz_lo: np.ndarray | None = None,
+    dz_hi: np.ndarray | None = None,
 ) -> np.ndarray:
     """Multi-scale (4x -> 2x -> 1x) soft anisotropic excess-slope diffusion to reduce 3D ink-slab shear.
 
     Flux is zero where `|grad dz| <= max_slope * vx_per_px`, leaving gentle sheet undulations untouched while
-    softening steep crater cliffs for 3D ink detectors (not a hard mathematical slope ceiling). Coarse levels
-    require fully valid cells (`den_c > 0.99`) so diffusion never bridges across thin 1-3 px holes/cracks.
-    Set `max_slope=0.0` to disable.
+    softening steep crater cliffs for 3D ink detectors. When `dz_lo` and/or `dz_hi` are given, every scale
+    update and fine diffusion step is projected back onto `[dz_lo, dz_hi]` so smoothing never pushes a valid
+    vertex outside its selected same-sheet corridor. Set `max_slope=0.0` to disable.
     """
     eff_slope = float(max_slope) if max_slope is not None else (float(config.max_slope) if config is not None else 0.10)
     if not (math.isfinite(eff_slope) and eff_slope >= 0.0):
@@ -1068,6 +1195,22 @@ def smooth_dz_slope_limited(
         u = np.where(v, u, 0.0)
     else:
         v = np.ones(u.shape, dtype=bool)
+    lo_arr: np.ndarray | None = None
+    hi_arr: np.ndarray | None = None
+    if dz_lo is not None:
+        lo_arr = np.nan_to_num(np.asarray(dz_lo, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        if lo_arr.shape != u.shape:
+            raise ValueError(f"dz_lo shape {lo_arr.shape} must match dz shape {u.shape}")
+    if dz_hi is not None:
+        hi_arr = np.nan_to_num(np.asarray(dz_hi, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        if hi_arr.shape != u.shape:
+            raise ValueError(f"dz_hi shape {hi_arr.shape} must match dz shape {u.shape}")
+    if lo_arr is not None and hi_arr is not None:
+        lo_arr = np.minimum(lo_arr, hi_arr)
+    if lo_arr is not None:
+        u = np.where(v, np.maximum(u, lo_arr), 0.0).astype(np.float32)
+    if hi_arr is not None:
+        u = np.where(v, np.minimum(u, hi_arr), 0.0).astype(np.float32)
     H, W = u.shape
     if eff_slope == 0.0 or int(n_iters) == 0 or H < 2 or W < 2:
         return u
@@ -1076,7 +1219,7 @@ def smooth_dz_slope_limited(
     for scale in (4, 2, 1):
         if scale == 1 or min(H, W) < 4 * scale:
             if scale == 1:
-                u = _excess_slope_diffuse(u, v, base_thr, int(n_iters))
+                u = _excess_slope_diffuse(u, v, base_thr, int(n_iters), lo=lo_arr, hi=hi_arr)
             continue
         hs, ws = max(2, H // scale), max(2, W // scale)
         num_c = cv2.resize(u * wf, (ws, hs), interpolation=cv2.INTER_AREA)
@@ -1089,6 +1232,10 @@ def smooth_dz_slope_limited(
         delta_f = cv2.resize(delta_c, (W, H), interpolation=cv2.INTER_LINEAR)
         vc_fine = cv2.resize(vc.astype(np.float32), (W, H), interpolation=cv2.INTER_NEAREST) > 0.5
         u = np.where(v & vc_fine, u + delta_f, u).astype(np.float32)
+        if lo_arr is not None:
+            u = np.maximum(u, lo_arr)
+        if hi_arr is not None:
+            u = np.minimum(u, hi_arr)
         u = np.where(v, u, 0.0).astype(np.float32)
     return u.astype(np.float32)
 
@@ -1168,6 +1315,91 @@ def detect_fiber_tilt_deg(sl: np.ndarray, max_deg: float = 90.0, *, voxel_um: fl
     return round(float(centers[best]), 2)
 
 
+def _ray_aabb_dz_bounds(
+    x: np.ndarray,
+    y: np.ndarray,
+    z: np.ndarray,
+    nx: np.ndarray,
+    ny: np.ndarray,
+    nz: np.ndarray,
+    x_max: float,
+    y_max: float,
+    z_max: float,
+    max_off: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute exact [dz_lo, dz_hi] keeping p + dz * n inside [0, x_max] x [0, y_max] x [0, z_max]."""
+    in_box = (
+        np.isfinite(x)
+        & np.isfinite(y)
+        & np.isfinite(z)
+        & (x >= 0.0)
+        & (x <= float(x_max))
+        & (y >= 0.0)
+        & (y <= float(y_max))
+        & (z >= 0.0)
+        & (z <= float(z_max))
+    )
+    lo = np.full(x.shape, -float(max_off), dtype=np.float32)
+    hi = np.full(x.shape, float(max_off), dtype=np.float32)
+    feasible = in_box.copy()
+    for p, d, hi_b in ((x, nx, float(x_max)), (y, ny, float(y_max)), (z, nz, float(z_max))):
+        moving = np.abs(d) > 1e-6
+        safe_d = np.where(moving, d, 1.0)
+        t0 = (0.0 - p) / safe_d
+        t1 = (hi_b - p) / safe_d
+        ax_lo = np.minimum(t0, t1)
+        ax_hi = np.maximum(t0, t1)
+        lo = np.where(moving, np.maximum(lo, ax_lo), lo)
+        hi = np.where(moving, np.minimum(hi, ax_hi), hi)
+        feasible &= moving | ((p >= 0.0) & (p <= hi_b))
+    feasible &= lo <= hi
+    lo = np.where(feasible, lo, 0.0).astype(np.float32)
+    hi = np.where(feasible, hi, 0.0).astype(np.float32)
+    return lo, hi, in_box
+
+
+def _sample_native_to_stored(dz_native: np.ndarray, H_orig: int, W_orig: int, uv_step: int) -> np.ndarray:
+    """Endpoint-aligned (`align_corners=True`) inverse sampling from native `(H, W)` to stored `(H_orig, W_orig)`."""
+    dz_f = np.asarray(dz_native, dtype=np.float32)
+    H_nat, W_nat = dz_f.shape
+    if (H_nat, W_nat) == (H_orig, W_orig) and uv_step == 1:
+        return dz_f.copy()
+    Hg = len(range(0, H_orig, uv_step))
+    Wg = len(range(0, W_orig, uv_step))
+    if Wg > 1 and W_nat > 1:
+        col_u = np.minimum(np.arange(W_orig, dtype=np.float32) / float(uv_step), float(Wg - 1))
+        mx_1d = col_u * (float(W_nat - 1) / float(Wg - 1))
+    else:
+        mx_1d = np.zeros(W_orig, dtype=np.float32)
+    if Hg > 1 and H_nat > 1:
+        row_v = np.minimum(np.arange(H_orig, dtype=np.float32) / float(uv_step), float(Hg - 1))
+        my_1d = row_v * (float(H_nat - 1) / float(Hg - 1))
+    else:
+        my_1d = np.zeros(H_orig, dtype=np.float32)
+    map_x = np.broadcast_to(mx_1d[None, :], (H_orig, W_orig)).astype(np.float32, copy=True)
+    map_y = np.broadcast_to(my_1d[:, None], (H_orig, W_orig)).astype(np.float32, copy=True)
+    return cv2.remap(dz_f, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _upsample_stored_to_native(
+    arr_orig: np.ndarray,
+    ok_orig: np.ndarray,
+    H_nat: int,
+    W_nat: int,
+    uv_step: int,
+) -> np.ndarray:
+    """Exact endpoint-aligned upsampling from stored `(H_orig, W_orig)` matching `upsample_tifxyz_to_native`."""
+    arr_g = arr_orig[::uv_step, ::uv_step]
+    ok_g = ok_orig[::uv_step, ::uv_step]
+    Hg, Wg = arr_g.shape
+    if (H_nat, W_nat) == (Hg, Wg):
+        return arr_g.astype(np.float32, copy=True)
+    filled = _fill_invalid_nearest(arr_g, ok_g)
+    map_x = np.linspace(0.0, float(max(Wg - 1, 0)), W_nat, dtype=np.float32)[None, :].repeat(H_nat, axis=0)
+    map_y = np.linspace(0.0, float(max(Hg - 1, 0)), H_nat, dtype=np.float32)[:, None].repeat(W_nat, axis=1)
+    return cv2.remap(filled.astype(np.float32), map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
 def export_repaired_tifxyz(
     src_tdir: Path,
     dst_tdir: Path,
@@ -1175,12 +1407,13 @@ def export_repaired_tifxyz(
     report: dict,
     *,
     uv_step: int = 1,
+    vol_bounds_l0: tuple[float, float, float] | None = None,
 ) -> None:
-    """Apply smooth normal offset `dz_grid` and write a brand-new VC3D-compatible tifxyz (non-destructive).
+    """Apply smooth normal offset `dz_grid` and atomically write a brand-new VC3D-compatible tifxyz (non-destructive).
 
-    Uses exact endpoint-aligned (`align_corners=True`) inverse sampling matching `upsample_tifxyz_to_native`
-    and `x[::uv_step, ::uv_step]`, so mesh nodes receive the exact native `dz` at their physical UV location
-    with zero half-cell shift, zero narrow-pocket attenuation, and zero `--uv-step > 1` misregistration.
+    Preserves `mask.tif` exclusions, uses exact endpoint-aligned (`align_corners=True`) inverse sampling
+    matching `upsample_tifxyz_to_native` and `x[::uv_step, ::uv_step]`, and stages writes in a temporary
+    sibling directory before swapping so a failed write never strips a previous output's mask.
     """
     src_tdir = Path(src_tdir)
     dst_tdir = Path(dst_tdir)
@@ -1189,11 +1422,13 @@ def export_repaired_tifxyz(
     step = int(uv_step)
     if step < 1:
         raise ValueError(f"uv_step must be >= 1, got {uv_step}")
-    dst_tdir.mkdir(parents=True, exist_ok=True)
     x = tifffile.imread(src_tdir / "x.tif").astype(np.float32)
     y = tifffile.imread(src_tdir / "y.tif").astype(np.float32)
     z = tifffile.imread(src_tdir / "z.tif").astype(np.float32)
     ok = valid_tifxyz_mask(x, y, z)
+    stored_mask = _read_optional_tifxyz_mask(src_tdir, x.shape)
+    if stored_mask is not None:
+        ok = ok & stored_mask
 
     has_normals = (src_tdir / "nx.tif").exists() and (src_tdir / "ny.tif").exists() and (src_tdir / "nz.tif").exists()
     if has_normals:
@@ -1220,50 +1455,64 @@ def export_repaired_tifxyz(
     else:
         nx, ny, nz = compute_masked_normals(x, y, z, ok)
 
-    dz_f = np.asarray(dz_grid, dtype=np.float32)
     H_orig, W_orig = x.shape
-    H_nat, W_nat = dz_f.shape
-    if (H_nat, W_nat) == (H_orig, W_orig) and step == 1:
-        dz_g = dz_f
+    dz_g = _sample_native_to_stored(dz_grid, H_orig, W_orig, step)
+    if vol_bounds_l0 is not None:
+        z_max_l0, y_max_l0, x_max_l0 = (float(vol_bounds_l0[0]), float(vol_bounds_l0[1]), float(vol_bounds_l0[2]))
+        max_step = float(np.max(np.abs(dz_g))) + 1.0 if dz_g.size else 1.0
+        s_lo, s_hi, in_scan = _ray_aabb_dz_bounds(x, y, z, nx, ny, nz, x_max_l0, y_max_l0, z_max_l0, max_step)
+        dz_g = np.where(ok & in_scan, np.clip(dz_g, s_lo, s_hi), 0.0).astype(np.float32)
+        x_disp = np.clip(x + dz_g * nx, 0.0, x_max_l0)
+        y_disp = np.clip(y + dz_g * ny, 0.0, y_max_l0)
+        z_disp = np.clip(z + dz_g * nz, 0.0, z_max_l0)
+        x_new = np.where(ok, np.where(in_scan, x_disp, x), -1.0).astype(np.float32)
+        y_new = np.where(ok, np.where(in_scan, y_disp, y), -1.0).astype(np.float32)
+        z_new = np.where(ok, np.where(in_scan, z_disp, z), -1.0).astype(np.float32)
     else:
-        Hg = len(range(0, H_orig, step))
-        Wg = len(range(0, W_orig, step))
-        if Wg > 1 and W_nat > 1:
-            col_u = np.minimum(np.arange(W_orig, dtype=np.float32) / float(step), float(Wg - 1))
-            mx_1d = col_u * (float(W_nat - 1) / float(Wg - 1))
-        else:
-            mx_1d = np.zeros(W_orig, dtype=np.float32)
-        if Hg > 1 and H_nat > 1:
-            row_v = np.minimum(np.arange(H_orig, dtype=np.float32) / float(step), float(Hg - 1))
-            my_1d = row_v * (float(H_nat - 1) / float(Hg - 1))
-        else:
-            my_1d = np.zeros(H_orig, dtype=np.float32)
-        map_x = np.broadcast_to(mx_1d[None, :], (H_orig, W_orig)).astype(np.float32, copy=True)
-        map_y = np.broadcast_to(my_1d[:, None], (H_orig, W_orig)).astype(np.float32, copy=True)
-        dz_g = cv2.remap(dz_f, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    x_new = np.where(ok, np.maximum(x + dz_g * nx, 0.0), x).astype(np.float32)
-    y_new = np.where(ok, np.maximum(y + dz_g * ny, 0.0), y).astype(np.float32)
-    z_new = np.where(ok, np.maximum(z + dz_g * nz, 0.0), z).astype(np.float32)
+        x_new = np.where(ok, np.maximum(x + dz_g * nx, 0.0), -1.0).astype(np.float32)
+        y_new = np.where(ok, np.maximum(y + dz_g * ny, 0.0), -1.0).astype(np.float32)
+        z_new = np.where(ok, np.maximum(z + dz_g * nz, 0.0), -1.0).astype(np.float32)
 
-    tifffile.imwrite(dst_tdir / "x.tif", x_new, compression="zlib")
-    tifffile.imwrite(dst_tdir / "y.tif", y_new, compression="zlib")
-    tifffile.imwrite(dst_tdir / "z.tif", z_new, compression="zlib")
-    if has_normals:
-        nx_new, ny_new, nz_new = compute_masked_normals(x_new, y_new, z_new, ok)
-        dot = nx_new * nx + ny_new * ny + nz_new * nz
-        flip = np.where(dot < 0.0, -1.0, 1.0).astype(np.float32)
-        tifffile.imwrite(dst_tdir / "nx.tif", (nx_new * flip).astype(np.float32), compression="zlib")
-        tifffile.imwrite(dst_tdir / "ny.tif", (ny_new * flip).astype(np.float32), compression="zlib")
-        tifffile.imwrite(dst_tdir / "nz.tif", (nz_new * flip).astype(np.float32), compression="zlib")
-    meta_p = src_tdir / "meta.json"
-    meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
-    if "bbox" in meta and ok.any():
-        meta["bbox"] = [
-            [float(x_new[ok].min()), float(y_new[ok].min()), float(z_new[ok].min())],
-            [float(x_new[ok].max()), float(y_new[ok].max()), float(z_new[ok].max())],
-        ]
-    meta["auto_surface_enhancer"] = report
-    (dst_tdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    dst_tdir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{dst_tdir.name}_tmp_", dir=str(dst_tdir.parent)))
+    try:
+        tifffile.imwrite(tmp_dir / "x.tif", x_new, compression="zlib")
+        tifffile.imwrite(tmp_dir / "y.tif", y_new, compression="zlib")
+        tifffile.imwrite(tmp_dir / "z.tif", z_new, compression="zlib")
+        tifffile.imwrite(tmp_dir / "mask.tif", np.where(ok, 255, 0).astype(np.uint8), compression="zlib")
+        if has_normals:
+            nx_new, ny_new, nz_new = compute_masked_normals(x_new, y_new, z_new, ok)
+            dot = nx_new * nx + ny_new * ny + nz_new * nz
+            flip = np.where(dot < 0.0, -1.0, 1.0).astype(np.float32)
+            tifffile.imwrite(tmp_dir / "nx.tif", (nx_new * flip).astype(np.float32), compression="zlib")
+            tifffile.imwrite(tmp_dir / "ny.tif", (ny_new * flip).astype(np.float32), compression="zlib")
+            tifffile.imwrite(tmp_dir / "nz.tif", (nz_new * flip).astype(np.float32), compression="zlib")
+        meta_p = src_tdir / "meta.json"
+        meta = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
+        if "bbox" in meta and ok.any():
+            meta["bbox"] = [
+                [float(x_new[ok].min()), float(y_new[ok].min()), float(z_new[ok].min())],
+                [float(x_new[ok].max()), float(y_new[ok].max()), float(z_new[ok].max())],
+            ]
+        meta["auto_surface_enhancer"] = report
+        (tmp_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        backup_dir: Path | None = None
+        if dst_tdir.exists():
+            backup_dir = dst_tdir.parent / f".{dst_tdir.name}_bak_{os.getpid()}_{int(time.time() * 1000)}"
+            os.replace(dst_tdir, backup_dir)
+        try:
+            os.replace(tmp_dir, dst_tdir)
+        except Exception:
+            if backup_dir is not None and backup_dir.exists() and not dst_tdir.exists():
+                os.replace(backup_dir, dst_tdir)
+            raise
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    except Exception:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
 
 def collect_sparse_tiles(
@@ -1339,34 +1588,49 @@ def sparse_surface_atlas_eval(
     level_scale = float(2 ** lvl_int)
     atlas_mod = _load_atlas_module(atlas_dir)
 
-    x_g = tifffile.imread(tdir / "x.tif").astype(np.float32)[::uv_step, ::uv_step]
-    y_g = tifffile.imread(tdir / "y.tif").astype(np.float32)[::uv_step, ::uv_step]
-    z_g = tifffile.imread(tdir / "z.tif").astype(np.float32)[::uv_step, ::uv_step]
-    ok_g = valid_tifxyz_mask(x_g, y_g, z_g)
+    x_orig = tifffile.imread(tdir / "x.tif").astype(np.float32)
+    y_orig = tifffile.imread(tdir / "y.tif").astype(np.float32)
+    z_orig = tifffile.imread(tdir / "z.tif").astype(np.float32)
+    ok_orig = valid_tifxyz_mask(x_orig, y_orig, z_orig)
+    stored_mask = _read_optional_tifxyz_mask(tdir, x_orig.shape)
+    if stored_mask is not None:
+        ok_orig = ok_orig & stored_mask
 
     if (tdir / "nx.tif").exists() and (tdir / "ny.tif").exists() and (tdir / "nz.tif").exists():
-        nx_g = tifffile.imread(tdir / "nx.tif").astype(np.float32)[::uv_step, ::uv_step]
-        ny_g = tifffile.imread(tdir / "ny.tif").astype(np.float32)[::uv_step, ::uv_step]
-        nz_g = tifffile.imread(tdir / "nz.tif").astype(np.float32)[::uv_step, ::uv_step]
-        n_fin = ok_g & np.isfinite(nx_g) & np.isfinite(ny_g) & np.isfinite(nz_g)
-        nLg = np.sqrt(np.where(n_fin, nx_g**2 + ny_g**2 + nz_g**2, 0.0))
-        good_ng = n_fin & (nLg > 1e-6)
-        if not good_ng.all():
-            fx, fy, fz = compute_masked_normals(x_g, y_g, z_g, ok_g)
-            if good_ng.any():
-                nx_u = nx_g[good_ng] / np.maximum(nLg[good_ng], 1e-6)
-                ny_u = ny_g[good_ng] / np.maximum(nLg[good_ng], 1e-6)
-                nz_u = nz_g[good_ng] / np.maximum(nLg[good_ng], 1e-6)
-                if float(np.median(nx_u * fx[good_ng] + ny_u * fy[good_ng] + nz_u * fz[good_ng])) < 0.0:
+        nx_orig = tifffile.imread(tdir / "nx.tif").astype(np.float32)
+        ny_orig = tifffile.imread(tdir / "ny.tif").astype(np.float32)
+        nz_orig = tifffile.imread(tdir / "nz.tif").astype(np.float32)
+        n_fin = ok_orig & np.isfinite(nx_orig) & np.isfinite(ny_orig) & np.isfinite(nz_orig)
+        nLo = np.sqrt(np.where(n_fin, nx_orig**2 + ny_orig**2 + nz_orig**2, 0.0))
+        good_no = n_fin & (nLo > 1e-6)
+        if not good_no.all():
+            fx, fy, fz = compute_masked_normals(x_orig, y_orig, z_orig, ok_orig)
+            if good_no.any():
+                nx_u = nx_orig[good_no] / np.maximum(nLo[good_no], 1e-6)
+                ny_u = ny_orig[good_no] / np.maximum(nLo[good_no], 1e-6)
+                nz_u = nz_orig[good_no] / np.maximum(nLo[good_no], 1e-6)
+                if float(np.median(nx_u * fx[good_no] + ny_u * fy[good_no] + nz_u * fz[good_no])) < 0.0:
                     fx, fy, fz = -fx, -fy, -fz
-            nx_g = np.where(good_ng, nx_g / np.maximum(nLg, 1e-6), fx)
-            ny_g = np.where(good_ng, ny_g / np.maximum(nLg, 1e-6), fy)
-            nz_g = np.where(good_ng, nz_g / np.maximum(nLg, 1e-6), fz)
+            nx_orig = np.where(good_no, nx_orig / np.maximum(nLo, 1e-6), fx)
+            ny_orig = np.where(good_no, ny_orig / np.maximum(nLo, 1e-6), fy)
+            nz_orig = np.where(good_no, nz_orig / np.maximum(nLo, 1e-6), fz)
         else:
-            nx_g, ny_g, nz_g = nx_g / nLg, ny_g / nLg, nz_g / nLg
-        nx_g, ny_g, nz_g = np.where(ok_g, nx_g, 0.0), np.where(ok_g, ny_g, 0.0), np.where(ok_g, nz_g, 0.0)
+            nx_orig, ny_orig, nz_orig = nx_orig / nLo, ny_orig / nLo, nz_orig / nLo
+        nx_orig, ny_orig, nz_orig = (
+            np.where(ok_orig, nx_orig, 0.0),
+            np.where(ok_orig, ny_orig, 0.0),
+            np.where(ok_orig, nz_orig, 0.0),
+        )
     else:
-        nx_g, ny_g, nz_g = compute_masked_normals(x_g, y_g, z_g, ok_g)
+        nx_orig, ny_orig, nz_orig = compute_masked_normals(x_orig, y_orig, z_orig, ok_orig)
+
+    x_g = x_orig[::uv_step, ::uv_step]
+    y_g = y_orig[::uv_step, ::uv_step]
+    z_g = z_orig[::uv_step, ::uv_step]
+    nx_g = nx_orig[::uv_step, ::uv_step]
+    ny_g = ny_orig[::uv_step, ::uv_step]
+    nz_g = nz_orig[::uv_step, ::uv_step]
+    ok_g = ok_orig[::uv_step, ::uv_step]
 
     # Upsample coarse tifxyz UV grid cleanly to native level spacing without hole bleed
     x, y, z, nx, ny, nz, ok, eff_vx_per_px = upsample_tifxyz_to_native(
@@ -1383,57 +1647,28 @@ def sparse_surface_atlas_eval(
     else:
         dev = torch.device("cpu")
     amp_dtype = torch.bfloat16 if (dev.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
-    is_plus = False
-    has_aff = False
-    if ckpt_path:
-        ckp = Path(ckpt_path).expanduser()
-        if not ckp.is_file():
-            raise FileNotFoundError(f"Checkpoint file not found: {ckp}")
-        with open(ckp, "rb") as _fh:
-            _hdr = _fh.read(10)
-        _is_st = ckp.suffix.lower() == ".safetensors" or (
-            len(_hdr) >= 10 and 2 <= int.from_bytes(_hdr[:8], "little") <= 100_000_000 and _hdr[8:9] == b"{"
-        )
-        if _is_st:
-            from safetensors.torch import load_file
-
-            sd = load_file(str(ckp), device="cpu")
-        else:
-            ck = torch.load(str(ckp), map_location="cpu", weights_only=True)
-            sd = (ck.get("ema") or ck.get("model") or ck.get("state_dict") or ck) if isinstance(ck, dict) else ck
-        if any(k.startswith("base.") for k in sd):
-            has_aff = any(k.startswith("aff_head.") for k in sd)
-            has_off = any(k.startswith("off_head.") for k in sd)
-            has_full_bb = any(k.startswith("base.backbone.blocks.0.") for k in sd)
-            model = build_atlas_plus(
-                atlas_mod,
-                use_aff=has_aff,
-                use_off=has_off,
-                load_base_weights=not has_full_bb,
-            ).to(dev)
-            model.load_state_dict(sd, strict=True)
-            is_plus = True
-        else:
-            model = atlas_mod.AtlasMiniH(grad_checkpointing=False).to(dev)
-            model.load_state_dict(sd, strict=True)
-            is_plus = False
-        model.eval()
-    else:
-        model = atlas_mod.AtlasMiniH.from_pretrained().to(dev).eval()
+    model, is_plus, has_aff = _load_atlas_checkpoint(atlas_mod, ckpt_path, dev)
 
     reader = FastScrollZarr(zarr_url, level=zarr_level, cache_root=cache_dir)
     Z_vol, Y_vol, X_vol = reader.shape
+    z_max_lvl, y_max_lvl, x_max_lvl = float(Z_vol - 1), float(Y_vol - 1), float(X_vol - 1)
 
     x_lvl = np.where(ok, x / level_scale, -1.0)
     y_lvl = np.where(ok, y / level_scale, -1.0)
     z_lvl = np.where(ok, z / level_scale, -1.0)
+    in_vol = (
+        ok
+        & (x_lvl >= 0.0) & (x_lvl <= x_max_lvl)
+        & (y_lvl >= 0.0) & (y_lvl <= y_max_lvl)
+        & (z_lvl >= 0.0) & (z_lvl <= z_max_lvl)
+    )
 
     side = 128
     ct_max_off = max_off + max(0, int(ct_extra_pad))
     eff_stride = min(int(stride_tile), max(16, side - 2 * ct_max_off))
     ray_m = max(4, min(ct_max_off, (side - eff_stride) // 2))
     tiles = collect_sparse_tiles(
-        z_lvl[ok], y_lvl[ok], x_lvl[ok], reader.shape, side=side, stride_tile=eff_stride, ray_margin=ray_m
+        z_lvl[in_vol], y_lvl[in_vol], x_lvl[in_vol], reader.shape, side=side, stride_tile=eff_stride, ray_margin=ray_m
     )
     print(
         f"[AutoEnhancer] Coarse {x_g.shape[0]}x{x_g.shape[1]} -> Native {H}x{W} ({eff_vx_per_px:.2f} vx/px) "
@@ -1452,7 +1687,6 @@ def sparse_surface_atlas_eval(
     active_tiles: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
     for z0, y0, x0 in tiles:
         z1, y1, x1 = z0 + side, y0 + side, x0 + side
-        # Allow boundary vertices at volume edges (0 or V) while preventing internal ray-clamping bleed.
         mz_lo = 0 if z0 == 0 else ray_m
         mz_hi = 0 if z1 >= Z_vol else ray_m
         my_lo = 0 if y0 == 0 else ray_m
@@ -1460,10 +1694,10 @@ def sparse_surface_atlas_eval(
         mx_lo = 0 if x0 == 0 else ray_m
         mx_hi = 0 if x1 >= X_vol else ray_m
         in_tile = (
-            ok
-            & (z_lvl >= z0 + mz_lo) & (z_lvl < z1 - mz_hi)
-            & (y_lvl >= y0 + my_lo) & (y_lvl < y1 - my_hi)
-            & (x_lvl >= x0 + mx_lo) & (x_lvl < x1 - mx_hi)
+            in_vol
+            & (z_lvl >= z0 + mz_lo) & (z_lvl <= min(float(z1 - mz_hi) - 1e-6, z_max_lvl))
+            & (y_lvl >= y0 + my_lo) & (y_lvl <= min(float(y1 - my_hi) - 1e-6, y_max_lvl))
+            & (x_lvl >= x0 + mx_lo) & (x_lvl <= min(float(x1 - mx_hi) - 1e-6, x_max_lvl))
         )
         if not in_tile.any():
             continue
@@ -1474,7 +1708,6 @@ def sparse_surface_atlas_eval(
     for bi in range(0, len(active_tiles), eff_bs):
         batch = active_tiles[bi : bi + eff_bs]
         subs = [_to_uint8_ct(reader.read(z0, z0 + side, y0, y0 + side, x0, x0 + side)) for z0, y0, x0, _, _ in batch]
-        # Pass raw uint8 [0..255] directly to BOTH AtlasMiniH and AtlasMiniHPlus (both call per-sample standardise() internally.)
         t_in = ensure_uint8_ct_scale(torch.from_numpy(np.stack(subs, axis=0)).to(dev))
         with torch.inference_mode(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=dev.type == "cuda"):
             if is_plus:
@@ -1496,15 +1729,25 @@ def sparse_surface_atlas_eval(
 
             sub_f = sub.astype(np.float32)
             for k, off in enumerate(range(-ct_max_off, ct_max_off + 1)):
-                sz = np.clip(z_lvl[vi, ui] + off * nz[vi, ui] - z0, 0, side - 1)
-                sy = np.clip(y_lvl[vi, ui] + off * ny[vi, ui] - y0, 0, side - 1)
-                sx = np.clip(x_lvl[vi, ui] + off * nx[vi, ui] - x0, 0, side - 1)
-                ct_sum[k, vi, ui] += map_coordinates(sub_f, [sz, sy, sx], order=1, mode="nearest") * wt
+                rz = z_lvl[vi, ui] + off * nz[vi, ui]
+                ry = y_lvl[vi, ui] + off * ny[vi, ui]
+                rx = x_lvl[vi, ui] + off * nx[vi, ui]
+                in_r = (rz >= 0.0) & (rz <= z_max_lvl) & (ry >= 0.0) & (ry <= y_max_lvl) & (rx >= 0.0) & (rx <= x_max_lvl)
+                sz = np.clip(rz - z0, 0, side - 1)
+                sy = np.clip(ry - y0, 0, side - 1)
+                sx = np.clip(rx - x0, 0, side - 1)
+                ct_v = np.where(in_r, map_coordinates(sub_f, [sz, sy, sx], order=1, mode="nearest"), 0.0)
+                ct_sum[k, vi, ui] += ct_v * wt
             for k, off in enumerate(range(-max_off, max_off + 1)):
-                sz = np.clip(z_lvl[vi, ui] + off * nz[vi, ui] - z0, 0, side - 1)
-                sy = np.clip(y_lvl[vi, ui] + off * ny[vi, ui] - y0, 0, side - 1)
-                sx = np.clip(x_lvl[vi, ui] + off * nx[vi, ui] - x0, 0, side - 1)
-                b_sum[k, vi, ui] += map_coordinates(b_prob, [sz, sy, sx], order=1, mode="nearest") * wt
+                rz = z_lvl[vi, ui] + off * nz[vi, ui]
+                ry = y_lvl[vi, ui] + off * ny[vi, ui]
+                rx = x_lvl[vi, ui] + off * nx[vi, ui]
+                in_r = (rz >= 0.0) & (rz <= z_max_lvl) & (ry >= 0.0) & (ry <= y_max_lvl) & (rx >= 0.0) & (rx <= x_max_lvl)
+                sz = np.clip(rz - z0, 0, side - 1)
+                sy = np.clip(ry - y0, 0, side - 1)
+                sx = np.clip(rx - x0, 0, side - 1)
+                b_v = np.where(in_r, map_coordinates(b_prob, [sz, sy, sx], order=1, mode="nearest"), 0.0)
+                b_sum[k, vi, ui] += b_v * wt
             if aff_map is not None:
                 sz0 = np.clip(z_lvl[vi, ui] - z0, 0, side - 1)
                 sy0 = np.clip(y_lvl[vi, ui] - y0, 0, side - 1)
@@ -1512,12 +1755,15 @@ def sparse_surface_atlas_eval(
                 aff_sum[vi, ui] += map_coordinates(aff_map, [sz0, sy0, sx0], order=1, mode="nearest") * wt
             w_sum[vi, ui] += wt
 
-    valid = ok & (w_sum > 0)
+    valid = in_vol & (w_sum > 0)
     denom = np.maximum(w_sum, 1e-6)
     ct_stack_full = np.clip(ct_sum / denom[None], 0, 255).astype(np.uint8)
     pad = ct_max_off - max_off
     ct_stack = ct_stack_full[pad : pad + D_b]
     b_stack = b_sum / denom[None]
+    if not valid.all():
+        ct_stack[:, ~valid] = 0
+        b_stack[:, ~valid] = 0.0
     aff_local = aff_sum / denom if has_aff else None
     return dict(
         ct_stack=ct_stack,
@@ -1526,12 +1772,21 @@ def sparse_surface_atlas_eval(
         b_stack=b_stack,
         aff_local=aff_local,
         valid=valid,
+        ok_nat=ok,
         x_nat=x,
         y_nat=y,
         z_nat=z,
         nx_nat=nx,
         ny_nat=ny,
         nz_nat=nz,
+        x_orig=x_orig,
+        y_orig=y_orig,
+        z_orig=z_orig,
+        nx_orig=nx_orig,
+        ny_orig=ny_orig,
+        nz_orig=nz_orig,
+        ok_orig=ok_orig,
+        vol_shape=(Z_vol, Y_vol, X_vol),
         effective_vx_per_px=eff_vx_per_px,
         level_scale=level_scale,
         n_tiles=len(tiles),
@@ -1676,9 +1931,36 @@ def main() -> None:
     ct_stack, b_stack, valid = ev["ct_stack"], ev["b_stack"], ev["valid"]
     vx_per_px = float(ev["effective_vx_per_px"])
     level_scale = float(ev.get("level_scale", 1.0))
+    Z_vol, Y_vol, X_vol = ev["vol_shape"]
+    z_max_lvl, y_max_lvl, x_max_lvl = float(Z_vol - 1), float(Y_vol - 1), float(X_vol - 1)
+    z_max_l0, y_max_l0, x_max_l0 = z_max_lvl * level_scale, y_max_lvl * level_scale, x_max_lvl * level_scale
+    x_nat, y_nat, z_nat = ev["x_nat"], ev["y_nat"], ev["z_nat"]
+    nx_nat, ny_nat, nz_nat = ev["nx_nat"], ev["ny_nat"], ev["nz_nat"]
+    x_orig, y_orig, z_orig = ev["x_orig"], ev["y_orig"], ev["z_orig"]
+    nx_orig, ny_orig, nz_orig = ev["nx_orig"], ev["ny_orig"], ev["nz_orig"]
+    ok_orig = ev["ok_orig"]
+    ok_nat = ev["ok_nat"]
+    H, W = x_nat.shape
+    H_orig, W_orig = x_orig.shape
+    Hg = len(range(0, H_orig, args.uv_step))
+    Wg = len(range(0, W_orig, args.uv_step))
+
     dz_atlas, dz_lo, dz_hi = compute_non_valley_corridor(
         b_stack, max_off=args.max_off, valley_thr=args.valley_thr, vx_per_px=vx_per_px, voxel_um=args.voxel_um
     )
+    scan_lo_nat, scan_hi_nat, _ = _ray_aabb_dz_bounds(
+        np.where(ok_nat, x_nat / level_scale, -1.0),
+        np.where(ok_nat, y_nat / level_scale, -1.0),
+        np.where(ok_nat, z_nat / level_scale, -1.0),
+        nx_nat, ny_nat, nz_nat,
+        x_max_lvl, y_max_lvl, z_max_lvl,
+        float(args.max_off),
+    )
+    dz_lo = np.where(valid, np.clip(dz_lo, scan_lo_nat, scan_hi_nat), 0.0).astype(np.float32)
+    dz_hi = np.where(valid, np.clip(dz_hi, scan_lo_nat, scan_hi_nat), 0.0).astype(np.float32)
+    dz_lo = np.minimum(dz_lo, dz_hi)
+    dz_atlas = np.where(valid, np.clip(dz_atlas, dz_lo, dz_hi), 0.0).astype(np.float32)
+
     dz_final, hv_span = g3_hv_corridor_refine(
         ct_stack, dz_atlas, dz_lo, dz_hi, max_off=args.max_off, vx_per_px=vx_per_px, voxel_um=args.voxel_um
     )
@@ -1689,22 +1971,98 @@ def main() -> None:
             sig_mask,
             max_slope=args.max_slope,
             vx_per_px=vx_per_px / level_scale,
+            dz_lo=dz_lo,
+            dz_hi=dz_hi,
         )
+    dz_final = np.where(valid, np.clip(dz_final, dz_lo, dz_hi), 0.0).astype(np.float32)
+
+    # Project dense offsets onto stored vertices and damp any coarse vertex whose reopened surface
+    # would leave CT scan bounds or the safe corridor, then audit on that reopened surface.
+    dz_stored_lvl = np.zeros((H_orig, W_orig), dtype=np.float32)
+    dz_eff_lvl = np.zeros((H, W), dtype=np.float32)
+    if valid.any():
+        dz_stored_lvl = _sample_native_to_stored(
+            np.where(valid, dz_final, 0.0).astype(np.float32), H_orig, W_orig, args.uv_step
+        )
+        s_lo_v, s_hi_v, in_scan_v = _ray_aabb_dz_bounds(
+            x_orig, y_orig, z_orig, nx_orig, ny_orig, nz_orig, x_max_l0, y_max_l0, z_max_l0, float(args.max_off) * level_scale
+        )
+        dz_stored_lvl = np.where(
+            ok_orig & in_scan_v,
+            np.clip(dz_stored_lvl, s_lo_v / level_scale, s_hi_v / level_scale),
+            0.0,
+        ).astype(np.float32)
+        safe_lo = np.minimum(dz_lo, 0.0)
+        safe_hi = np.maximum(dz_hi, 0.0)
+        rows_q = np.linspace(0.0, float((Hg - 1) * args.uv_step), H, dtype=np.float32)[:, None].repeat(W, axis=1)
+        cols_q = np.linspace(0.0, float((Wg - 1) * args.uv_step), W, dtype=np.float32)[None, :].repeat(H, axis=0)
+        for it_damp in range(8):
+            dz_l0 = dz_stored_lvl * level_scale
+            x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, 0.0, x_max_l0), x_orig), -1.0).astype(np.float32)
+            y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, 0.0, y_max_l0), y_orig), -1.0).astype(np.float32)
+            z_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(z_orig + dz_l0 * nz_orig, 0.0, z_max_l0), z_orig), -1.0).astype(np.float32)
+            x_lin = _upsample_stored_to_native(x_rep_o, ok_orig, H, W, args.uv_step)
+            y_lin = _upsample_stored_to_native(y_rep_o, ok_orig, H, W, args.uv_step)
+            z_lin = _upsample_stored_to_native(z_rep_o, ok_orig, H, W, args.uv_step)
+            dz_eff_lvl = np.where(
+                valid, ((x_lin - x_nat) * nx_nat + (y_lin - y_nat) * ny_nat + (z_lin - z_nat) * nz_nat) / level_scale, 0.0
+            ).astype(np.float32)
+            bad = valid & (
+                (dz_eff_lvl < safe_lo - 1e-3)
+                | (dz_eff_lvl > safe_hi + 1e-3)
+                | (x_lin < -1e-3) | (x_lin > x_max_l0 + 1e-3)
+                | (y_lin < -1e-3) | (y_lin > y_max_l0 + 1e-3)
+                | (z_lin < -1e-3) | (z_lin > z_max_l0 + 1e-3)
+            )
+            if not bad.any():
+                break
+            bi, bj = np.where(bad)
+            rf = rows_q[bi, bj]
+            cf = cols_q[bi, bj]
+            bad_v = np.zeros((H_orig, W_orig), dtype=bool)
+            r0 = np.clip(np.floor(rf).astype(np.int32), 0, H_orig - 1)
+            c0 = np.clip(np.floor(cf).astype(np.int32), 0, W_orig - 1)
+            for dr in (0, 1):
+                rr = np.clip(r0 + dr, 0, H_orig - 1)
+                for dc in (0, 1):
+                    cc = np.clip(c0 + dc, 0, W_orig - 1)
+                    bad_v[rr, cc] = True
+            if it_damp < 7:
+                dz_stored_lvl = np.where(bad_v, dz_stored_lvl * 0.5, dz_stored_lvl).astype(np.float32)
+            else:
+                dz_stored_lvl = np.where(bad_v, 0.0, dz_stored_lvl).astype(np.float32)
+
+        dz_l0 = dz_stored_lvl * level_scale
+        x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, 0.0, x_max_l0), x_orig), -1.0).astype(np.float32)
+        y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, 0.0, y_max_l0), y_orig), -1.0).astype(np.float32)
+        z_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(z_orig + dz_l0 * nz_orig, 0.0, z_max_l0), z_orig), -1.0).astype(np.float32)
+        x_lin = _upsample_stored_to_native(x_rep_o, ok_orig, H, W, args.uv_step)
+        y_lin = _upsample_stored_to_native(y_rep_o, ok_orig, H, W, args.uv_step)
+        z_lin = _upsample_stored_to_native(z_rep_o, ok_orig, H, W, args.uv_step)
+        dz_eff_lvl = np.where(
+            valid, ((x_lin - x_nat) * nx_nat + (y_lin - y_nat) * ny_nat + (z_lin - z_nat) * nz_nat) / level_scale, 0.0
+        ).astype(np.float32)
+
     tilt_deg = detect_fiber_tilt_deg(ct_stack[args.max_off], voxel_um=float(args.voxel_um) * vx_per_px)
     valley_cross_pct = compute_valley_crossing_pct(
-        b_stack, dz_final, valid, max_off=args.max_off, valley_thr=args.valley_thr
+        b_stack, dz_eff_lvl, valid, max_off=args.max_off, valley_thr=args.valley_thr
     )
 
     abs_drift = np.abs(dz_atlas[valid]) * level_scale
-    valid_vertex_pct = float(valid.mean() * 100.0)
+    valid_vertex_pct = float(valid.sum() / max(int(ok_nat.sum()), 1) * 100.0)
     pct_on_sheet_2vx = float((abs_drift <= 2.0).mean() * 100.0) if valid.any() else 0.0
     pct_drifted_45vx = float((abs_drift > 4.5).mean() * 100.0) if valid.any() else 0.0
     mean_band_raw = float(b_stack[args.max_off][valid].mean()) if valid.any() else 0.0
-    H, W = dz_final.shape
     yy, xx = np.indices((H, W))
-    k_rep = np.clip(np.rint(dz_final + args.max_off).astype(np.int32), 0, 2 * args.max_off)
-    ct_rep = ct_stack[k_rep, yy, xx]
-    b_rep = b_stack[k_rep, yy, xx]
+    D_b = b_stack.shape[0]
+    kf_rep = np.clip(dz_eff_lvl + float(args.max_off), 0.0, float(D_b - 1))
+    k0_rep = np.floor(kf_rep).astype(np.int32)
+    k1_rep = np.minimum(k0_rep + 1, D_b - 1)
+    w1_rep = (kf_rep - k0_rep).astype(np.float32)
+    ct_rep = np.clip(
+        np.rint((1.0 - w1_rep) * ct_stack[k0_rep, yy, xx] + w1_rep * ct_stack[k1_rep, yy, xx]), 0, 255
+    ).astype(np.uint8)
+    b_rep = (1.0 - w1_rep) * b_stack[k0_rep, yy, xx] + w1_rep * b_stack[k1_rep, yy, xx]
     mean_band_rep = float(b_rep[valid].mean()) if valid.any() else 0.0
     aff_mean = float(ev["aff_local"][valid].mean()) if (ev["aff_local"] is not None and valid.any()) else None
     aff_low_pct = float((ev["aff_local"][valid] < 0.35).mean() * 100.0) if (ev["aff_local"] is not None and valid.any()) else None
@@ -1769,13 +2127,21 @@ def main() -> None:
     ])
     cv2.imwrite(str(out_dir / "same_sheet_verification.png"), diag)
 
-    if args.fix:
-        dz_export = _fill_invalid_nearest(dz_final, valid) * float(ev.get("level_scale", 1.0))
-        export_repaired_tifxyz(args.tifxyz, out_dir / "repaired_tifxyz", dz_export, report, uv_step=args.uv_step)
+    if args.fix and valid.any():
+        export_repaired_tifxyz(
+            args.tifxyz,
+            out_dir / "repaired_tifxyz",
+            dz_stored_lvl * level_scale,
+            report,
+            uv_step=1,
+            vol_bounds_l0=(z_max_l0, y_max_l0, x_max_l0),
+        )
         report["repaired_tifxyz"] = str(out_dir / "repaired_tifxyz")
         (out_dir / "same_sheet_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     print(json.dumps(report, indent=2))
+    if not scale_res["pr2686_pass"] or verdict == "FAIL_NO_VOLUME_OVERLAP":
+        sys.exit(2)
 
 
 if __name__ == "__main__":

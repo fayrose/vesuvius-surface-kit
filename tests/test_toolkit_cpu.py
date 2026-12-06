@@ -1065,26 +1065,36 @@ def test_fix_airgaps_backported_corridor_mask_ckpt_bounds_and_audit(tmp_path: Pa
     y_i, x_i = np.indices((H, W))
     assert int(((b_stack[max_off] >= 0.20) & (b_stack[k_sm, y_i, x_i] < 0.20)).sum()) == 0
 
-    # 2. mask.tif preservation & vol_bounds_l0 OOB clamping in export_repaired_tifxyz
+    # 2. mask.tif hidden-XYZ preservation, active-only bbox, vol_bounds_l0 OOB clamping, & uv_step trailing freeze
     src = tmp_path / "masked_src"
     dst = tmp_path / "masked_dst"
     src.mkdir()
     gy, gx = np.indices((12, 12), dtype=np.float32)
     z_m = np.full_like(gx, 30.0)
-    z_m[1, 1] = 90.0
-    tifffile.imwrite(src / "x.tif", 10.0 + gx * 4.0)
-    tifffile.imwrite(src / "y.tif", 10.0 + gy * 4.0)
+    z_m[1, 1] = 90.0  # hidden valid coord excluded by mask.tif
+    x_m = 10.0 + gx * 4.0
+    y_m = 10.0 + gy * 4.0
+    x_m[0, 0], y_m[0, 0], z_m[0, 0] = -1.0, -1.0, -1.0  # true invalid hole
+    tifffile.imwrite(src / "x.tif", x_m)
+    tifffile.imwrite(src / "y.tif", y_m)
     tifffile.imwrite(src / "z.tif", z_m)
     m = np.full((12, 12), 255, dtype=np.uint8)
     m[:3, :3] = 0
     tifffile.imwrite(src / "mask.tif", m)
-    (src / "meta.json").write_text('{"scale": [0.25, 0.25]}', encoding="utf-8")
+    (src / "meta.json").write_text('{"scale": [0.25, 0.25], "bbox": [[0, 0, 0], [100, 100, 100]]}', encoding="utf-8")
     ae.export_repaired_tifxyz(src, dst, np.full((12, 12), 4.0, dtype=np.float32), {"verdict": "OK"}, vol_bounds_l0=(63.0, 63.0, 63.0))
     m_out = tifffile.imread(dst / "mask.tif")
     z_out = tifffile.imread(dst / "z.tif")
+    meta_out = json.loads((dst / "meta.json").read_text(encoding="utf-8"))
     assert (m_out[:3, :3] == 0).all() and (m_out[3:, 3:] == 255).all()
-    assert (z_out[:3, :3] == -1.0).all()
+    assert float(z_out[0, 0]) == -1.0
+    assert float(z_out[1, 1]) == pytest.approx(90.0, abs=1e-4)
+    assert float(z_out[0, 2]) == pytest.approx(30.0, abs=1e-4)
     assert float(z_out[3:, 3:].max()) <= 63.0
+    assert meta_out["bbox"][1][2] <= 63.0
+    # Unsampled trailing row 7 and col 7 under uv_step=2 stay frozen at 0.0
+    dz_s = ae._sample_native_to_stored(np.full((13, 13), 4.0, dtype=np.float32), 8, 8, uv_step=2)
+    assert np.allclose(dz_s[7, :], 0.0) and np.allclose(dz_s[:, 7], 0.0) and np.allclose(dz_s[:7, :7], 4.0)
 
     # 3. Partial & full-backbone _load_atlas_checkpoint guards
     calls = {"n": 0}

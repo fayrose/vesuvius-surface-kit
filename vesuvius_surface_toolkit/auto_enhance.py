@@ -1359,7 +1359,11 @@ def _ray_aabb_dz_bounds(
 
 
 def _sample_native_to_stored(dz_native: np.ndarray, H_orig: int, W_orig: int, uv_step: int) -> np.ndarray:
-    """Endpoint-aligned (`align_corners=True`) inverse sampling from native `(H, W)` to stored `(H_orig, W_orig)`."""
+    """Endpoint-aligned (`align_corners=True`) inverse sampling from native `(H, W)` to stored `(H_orig, W_orig)`.
+
+    Any unsampled trailing rows or columns past `((Hg - 1) * uv_step, (Wg - 1) * uv_step)` are frozen at `0.0`
+    so `--uv-step > 1` never extrapolates offsets onto unchecked edges.
+    """
     dz_f = np.asarray(dz_native, dtype=np.float32)
     H_nat, W_nat = dz_f.shape
     if (H_nat, W_nat) == (H_orig, W_orig) and uv_step == 1:
@@ -1378,7 +1382,14 @@ def _sample_native_to_stored(dz_native: np.ndarray, H_orig: int, W_orig: int, uv
         my_1d = np.zeros(H_orig, dtype=np.float32)
     map_x = np.broadcast_to(mx_1d[None, :], (H_orig, W_orig)).astype(np.float32, copy=True)
     map_y = np.broadcast_to(my_1d[:, None], (H_orig, W_orig)).astype(np.float32, copy=True)
-    return cv2.remap(dz_f, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    out = cv2.remap(dz_f, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    max_r = (Hg - 1) * uv_step
+    max_c = (Wg - 1) * uv_step
+    if max_r + 1 < H_orig:
+        out[max_r + 1 :, :] = 0.0
+    if max_c + 1 < W_orig:
+        out[:, max_c + 1 :] = 0.0
+    return out
 
 
 def _upsample_stored_to_native(
@@ -1425,10 +1436,12 @@ def export_repaired_tifxyz(
     x = tifffile.imread(src_tdir / "x.tif").astype(np.float32)
     y = tifffile.imread(src_tdir / "y.tif").astype(np.float32)
     z = tifffile.imread(src_tdir / "z.tif").astype(np.float32)
-    ok = valid_tifxyz_mask(x, y, z)
+    geom_valid = valid_tifxyz_mask(x, y, z)
+    ok = geom_valid.copy()
     stored_mask = _read_optional_tifxyz_mask(src_tdir, x.shape)
     if stored_mask is not None:
         ok = ok & stored_mask
+    hidden_valid = geom_valid & (~ok)
 
     has_normals = (src_tdir / "nx.tif").exists() and (src_tdir / "ny.tif").exists() and (src_tdir / "nz.tif").exists()
     if has_normals:
@@ -1465,13 +1478,18 @@ def export_repaired_tifxyz(
         x_disp = np.clip(x + dz_g * nx, 0.0, x_max_l0)
         y_disp = np.clip(y + dz_g * ny, 0.0, y_max_l0)
         z_disp = np.clip(z + dz_g * nz, 0.0, z_max_l0)
-        x_new = np.where(ok, np.where(in_scan, x_disp, x), -1.0).astype(np.float32)
-        y_new = np.where(ok, np.where(in_scan, y_disp, y), -1.0).astype(np.float32)
-        z_new = np.where(ok, np.where(in_scan, z_disp, z), -1.0).astype(np.float32)
+        x_act = np.where(in_scan, x_disp, x)
+        y_act = np.where(in_scan, y_disp, y)
+        z_act = np.where(in_scan, z_disp, z)
     else:
-        x_new = np.where(ok, np.maximum(x + dz_g * nx, 0.0), -1.0).astype(np.float32)
-        y_new = np.where(ok, np.maximum(y + dz_g * ny, 0.0), -1.0).astype(np.float32)
-        z_new = np.where(ok, np.maximum(z + dz_g * nz, 0.0), -1.0).astype(np.float32)
+        x_act = np.maximum(x + dz_g * nx, 0.0)
+        y_act = np.maximum(y + dz_g * ny, 0.0)
+        z_act = np.maximum(z + dz_g * nz, 0.0)
+
+    # Preserve raw XYZ hidden by mask.tif (so VC3D can recover them later); invalid holes stay -1.0
+    x_new = np.where(ok, x_act, np.where(hidden_valid, x, -1.0)).astype(np.float32)
+    y_new = np.where(ok, y_act, np.where(hidden_valid, y, -1.0)).astype(np.float32)
+    z_new = np.where(ok, z_act, np.where(hidden_valid, z, -1.0)).astype(np.float32)
 
     dst_tdir.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=f".{dst_tdir.name}_tmp_", dir=str(dst_tdir.parent)))
@@ -1996,7 +2014,10 @@ def main() -> None:
         safe_hi = np.maximum(dz_hi, 0.0)
         rows_q = np.linspace(0.0, float((Hg - 1) * args.uv_step), H, dtype=np.float32)[:, None].repeat(W, axis=1)
         cols_q = np.linspace(0.0, float((Wg - 1) * args.uv_step), W, dtype=np.float32)[None, :].repeat(H, axis=0)
-        for it_damp in range(8):
+        yy_d, xx_d = np.indices((H, W))
+        D_bd = b_stack.shape[0]
+        b_raw_d = b_stack[args.max_off]
+        for it_damp in range(24):
             dz_l0 = dz_stored_lvl * level_scale
             x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, 0.0, x_max_l0), x_orig), -1.0).astype(np.float32)
             y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, 0.0, y_max_l0), y_orig), -1.0).astype(np.float32)
@@ -2007,14 +2028,25 @@ def main() -> None:
             dz_eff_lvl = np.where(
                 valid, ((x_lin - x_nat) * nx_nat + (y_lin - y_nat) * ny_nat + (z_lin - z_nat) * nz_nat) / level_scale, 0.0
             ).astype(np.float32)
-            bad = valid & (
-                (dz_eff_lvl < safe_lo - 1e-3)
-                | (dz_eff_lvl > safe_hi + 1e-3)
-                | (x_lin < -1e-3) | (x_lin > x_max_l0 + 1e-3)
-                | (y_lin < -1e-3) | (y_lin > y_max_l0 + 1e-3)
-                | (z_lin < -1e-3) | (z_lin > z_max_l0 + 1e-3)
+            kf_d = np.clip(dz_eff_lvl + float(args.max_off), 0.0, float(D_bd - 1))
+            k0_d = np.floor(kf_d).astype(np.int32)
+            k1_d = np.minimum(k0_d + 1, D_bd - 1)
+            w1_d = (kf_d - k0_d).astype(np.float32)
+            b_rep_d = (1.0 - w1_d) * b_stack[k0_d, yy_d, xx_d] + w1_d * b_stack[k1_d, yy_d, xx_d]
+            bad_corr = valid & ((dz_eff_lvl < safe_lo - 0.05) | (dz_eff_lvl > safe_hi + 0.05))
+            bad_oob = valid & (
+                ((x_lin < 0.0) & (x_lin < x_nat))
+                | ((x_lin > x_max_l0) & (x_lin > x_nat))
+                | ((y_lin < 0.0) & (y_lin < y_nat))
+                | ((y_lin > y_max_l0) & (y_lin > y_nat))
+                | ((z_lin < 0.0) & (z_lin < z_nat))
+                | ((z_lin > z_max_l0) & (z_lin > z_nat))
             )
+            bad_band = valid & (b_raw_d >= args.valley_thr) & (b_rep_d < args.valley_thr) & (b_rep_d < b_raw_d - 1e-4)
+            bad = bad_corr | bad_oob | bad_band
             if not bad.any():
+                break
+            if not np.any(dz_stored_lvl != 0.0):
                 break
             bi, bj = np.where(bad)
             rf = rows_q[bi, bj]
@@ -2022,26 +2054,17 @@ def main() -> None:
             bad_v = np.zeros((H_orig, W_orig), dtype=bool)
             r0 = np.clip(np.floor(rf).astype(np.int32), 0, H_orig - 1)
             c0 = np.clip(np.floor(cf).astype(np.int32), 0, W_orig - 1)
-            for dr in (0, 1):
+            for dr in (-1, 0, 1, 2):
                 rr = np.clip(r0 + dr, 0, H_orig - 1)
-                for dc in (0, 1):
+                for dc in (-1, 0, 1, 2):
                     cc = np.clip(c0 + dc, 0, W_orig - 1)
                     bad_v[rr, cc] = True
-            if it_damp < 7:
+            if it_damp < 16:
                 dz_stored_lvl = np.where(bad_v, dz_stored_lvl * 0.5, dz_stored_lvl).astype(np.float32)
-            else:
+            elif it_damp < 22:
                 dz_stored_lvl = np.where(bad_v, 0.0, dz_stored_lvl).astype(np.float32)
-
-        dz_l0 = dz_stored_lvl * level_scale
-        x_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(x_orig + dz_l0 * nx_orig, 0.0, x_max_l0), x_orig), -1.0).astype(np.float32)
-        y_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(y_orig + dz_l0 * ny_orig, 0.0, y_max_l0), y_orig), -1.0).astype(np.float32)
-        z_rep_o = np.where(ok_orig, np.where(in_scan_v, np.clip(z_orig + dz_l0 * nz_orig, 0.0, z_max_l0), z_orig), -1.0).astype(np.float32)
-        x_lin = _upsample_stored_to_native(x_rep_o, ok_orig, H, W, args.uv_step)
-        y_lin = _upsample_stored_to_native(y_rep_o, ok_orig, H, W, args.uv_step)
-        z_lin = _upsample_stored_to_native(z_rep_o, ok_orig, H, W, args.uv_step)
-        dz_eff_lvl = np.where(
-            valid, ((x_lin - x_nat) * nx_nat + (y_lin - y_nat) * ny_nat + (z_lin - z_nat) * nz_nat) / level_scale, 0.0
-        ).astype(np.float32)
+            else:
+                dz_stored_lvl.fill(0.0)
 
     tilt_deg = detect_fiber_tilt_deg(ct_stack[args.max_off], voxel_um=float(args.voxel_um) * vx_per_px)
     valley_cross_pct = compute_valley_crossing_pct(

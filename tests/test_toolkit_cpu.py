@@ -1171,3 +1171,68 @@ def test_fix_airgaps_backported_corridor_mask_ckpt_bounds_and_audit(tmp_path: Pa
     rep_oob = json.loads((out_oob / "same_sheet_report.json").read_text(encoding="utf-8"))
     assert rep_oob["verdict"] == "FAIL_NO_VOLUME_OVERLAP" and rep_oob["valid_vertex_pct"] == 0.0
     assert not (out_oob / "repaired_tifxyz").exists()
+
+    # 5. Normalized hole blur (weak rim b=0.28 next to ~valid hole must NOT jump onto bright wrap at dz=+5)
+    b_hole = np.zeros((17, 32, 32), dtype=np.float32)
+    v_hole = np.ones((32, 32), dtype=bool)
+    v_hole[:, :16] = False
+    z_h = np.arange(-8, 9, dtype=np.float32)[:, None, None]
+    b_v = 0.28 * np.exp(-0.5 * (z_h / 1.1) ** 2) + 0.90 * np.exp(-0.5 * ((z_h - 5.0) / 1.1) ** 2)
+    b_hole[:, v_hole] = np.broadcast_to(b_v, (17, 32, 32))[:, v_hole]
+    dz_h, _, dz_hi_h = compute_non_valley_corridor(b_hole, max_off=8, valley_thr=0.20, vx_per_px=1.0, valid=v_hole)
+    assert float(np.abs(dz_h[16, 16])) < 1.0 and float(dz_hi_h[16, 16]) < 2.5
+
+    # 6. Fresh uuid / cleared area + BaseException fallback rollback & double-failure backup preservation
+    (src / "meta.json").write_text('{"uuid": "src-old-uuid", "area": 123.4, "scale": [0.25, 0.25]}', encoding="utf-8")
+    dst2 = tmp_path / "atomic_dst"
+    ae.export_repaired_tifxyz(src, dst2, np.full((12, 12), 2.0, dtype=np.float32), {"verdict": "OK"})
+    meta2 = json.loads((dst2 / "meta.json").read_text(encoding="utf-8"))
+    assert meta2.get("uuid") and meta2["uuid"] != "src-old-uuid"
+    assert "area" not in meta2 and meta2["auto_surface_enhancer"].get("source_uuid") == "src-old-uuid"
+    mid_z = tifffile.imread(dst2 / "z.tif").copy()
+
+    real_replace = ae.os.replace
+    n_rep = {"n": 0}
+
+    def _kb_on_second(a, b):
+        n_rep["n"] += 1
+        if n_rep["n"] == 2:
+            raise KeyboardInterrupt("simulated interrupt")
+        return real_replace(a, b)
+
+    monkeypatch.setattr(ae, "_try_linux_atomic_exchange", lambda a, b: False)
+    monkeypatch.setattr(ae.os, "replace", _kb_on_second)
+    with pytest.raises(KeyboardInterrupt):
+        ae.export_repaired_tifxyz(src, dst2, np.full((12, 12), 5.0, dtype=np.float32), {"verdict": "OK"})
+    monkeypatch.undo()
+    assert np.allclose(tifffile.imread(dst2 / "z.tif"), mid_z, atol=1e-5)
+
+    def _fail_both(a, b):
+        if Path(b) == dst2:
+            raise OSError("simulated publish + restore failure")
+        return real_replace(a, b)
+
+    monkeypatch.setattr(ae, "_try_linux_atomic_exchange", lambda a, b: False)
+    monkeypatch.setattr(ae.os, "replace", _fail_both)
+    with pytest.raises(OSError):
+        ae.export_repaired_tifxyz(src, dst2, np.full((12, 12), 5.0, dtype=np.float32), {"verdict": "OK"})
+    monkeypatch.undo()
+    baks = list(dst2.parent.glob(f".{dst2.name}_bak_*"))
+    assert not dst2.exists() and len(baks) == 1 and (baks[0] / "prev" / "z.tif").is_file()
+
+    # 7. Scale mismatch with --fix exits 2 and refuses to export repaired_tifxyz
+    bad_sc = tmp_path / "bad_sc"
+    bad_sc.mkdir()
+    tifffile.imwrite(bad_sc / "x.tif", 10.0 + gx8 * 4.0)
+    tifffile.imwrite(bad_sc / "y.tif", 10.0 + gy8 * 4.0)
+    tifffile.imwrite(bad_sc / "z.tif", np.full_like(gx8, 30.0))
+    (bad_sc / "meta.json").write_text('{"scale": [0.05, 0.05]}', encoding="utf-8")
+    out_sc = tmp_path / "out_bad_sc"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["vesuvius-fix-airgaps", str(bad_sc), "--zarr", str(tmp_path / "small64.zarr"), "--atlas-dir", str(atlas_dir), "--out-dir", str(out_sc), "--device", "cpu", "--fix"],
+    )
+    with pytest.raises(SystemExit) as ex2:
+        ae.main()
+    assert ex2.value.code == 2
+    assert not (out_sc / "repaired_tifxyz").exists()

@@ -132,7 +132,7 @@ extern "C" VSK_EXPORT int mutex_watershed_3d_full(
     auto push_rep = [&](int64_t idx1, int64_t idx2, uint8_t a) {
         int32_t u = vid[idx1], v = vid[idx2];
         if (u >= 0 && v >= 0 && a < rep_thr) {
-            // Injected rep_boost (clamped to [-255, 255], default +8): positive favors cleaner separation
+            // Injected rep_boost (clamped to [-255, 255]; Python LayerSeparatorConfig defaults to -2): positive favors cleaner separation
             int rw = std::max(0, std::min(255, (int)(255 - a) + rboost));
             buckets[2 * rw + 1].push_back({u, v});
             n_rep++;
@@ -311,7 +311,7 @@ extern "C" VSK_EXPORT int mutex_watershed_3d_ex(
     );
 }
 
-// Backwards-compatible C ABI entry point using the Pareto-optimal default rep_boost = +8.
+// Backwards-compatible legacy C ABI entry point passing rep_boost = +8 (Python LayerSeparatorConfig defaults to -2).
 extern "C" VSK_EXPORT int mutex_watershed_3d(
     int Z, int H, int W,
     const uint8_t* band,

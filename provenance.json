@@ -1,0 +1,202 @@
+{
+  "model": "Clean-Aff18-Open",
+  "version": "1.1",
+  "license": "MIT",
+  "checkpoint": {
+    "filename": "clean_aff18_open_v1_1.safetensors",
+    "format": "safetensors (fp32, zero pickle, zero optimizer state, zero local paths)",
+    "n_tensors": 240,
+    "n_trainable_params": 26760951,
+    "n_state_elements": 26761031,
+    "size_bytes": 107070276,
+    "sha256": "be3834f9200bc4fe3259ca9b90232449d9c26f2841e601f5fcbbc34b457553fe"
+  },
+  "pretrained_backbone": {
+    "repo_id": "scrollprize/dinovol_ps8_9.6um_101626",
+    "checkpoint": "teacher_305k.pt",
+    "revision": "02164a5b60bc948fad038617cd7d5c5255fa4333",
+    "license_note": "HF repo currently has no license tag or README; MIT weight reuse inferred from ScrollPrize villa/dinovol/LICENSE (MIT) and sibling scrollprize/dinovol_v2_* HF repos, pending explicit tag on 101626.",
+    "zero_atlas_mini_h": true
+  },
+  "compliance": {
+    "zero_gp2027_scrolls": true,
+    "zero_gp2027_top_third_z": true,
+    "zero_gp2027_bottom_two_thirds_z": true,
+    "zero_atlas15k": true,
+    "zero_atlas_mini_h": true,
+    "zero_learned_tracer_meshes": true,
+    "excluded_mesh_families": [
+      "surface_m7",
+      "lasagna",
+      "s1_banner",
+      "auto_grown",
+      "z_dbg_gen",
+      "ATLAS-15k"
+    ],
+    "excluded_scrolls": [
+      "All GP2027 reserved scrolls",
+      "PHerc0172",
+      "PHerc0211",
+      "PHerc0306B",
+      "PHerc0343",
+      "PHerc0343P",
+      "PHerc0813",
+      "PHerc1218",
+      "PHercMAN5"
+    ],
+    "aabb_exclusion_margin_voxels": 64,
+    "cross_branch_train_val_disjoint_margin_voxels": 64,
+    "dark_lt50_in_code3_max": 0.0
+  },
+  "dataset_summary": {
+    "internal_build_manifest_md5": "294914fc74bc82a2a815527727a52b2b",
+    "manifest_md5_note": "MD5 of internal build cache manifest prior to relative-path normalization; released builder writes portable relative cube paths.",
+    "total_cubes": 2659,
+    "train_branch_a": 1342,
+    "val_branch_a": 120,
+    "train_branch_b": 1152,
+    "val_branch_b": 45,
+    "branch_a_scroll_balanced": true,
+    "branch_a_scroll_prob_mass": {
+      "PHerc1667": 0.5,
+      "PHerc0009B": 0.5
+    },
+    "branch_a_quality_gates": {
+      "min_adj_d8_frac": 0.05,
+      "mean_adj_d8_frac": 0.5743,
+      "branch_a1_min_otsu_recall": 0.18,
+      "branch_a2_min_otsu_recall": 0.08,
+      "max_code3_frac": 0.45,
+      "mean_code0_frac": 0.6094,
+      "mean_code3_frac": 0.2869
+    },
+    "branch_b_supervision": {
+      "method": "Classical 3D Structure Tensor (sigma=1.6, rho=5.0) on raw unlabeled CT",
+      "zero_tifxyz": true,
+      "w_norm_st": 0.5,
+      "w_aff_same_st": 0.0
+    }
+  },
+  "lineage_sources": [
+    {
+      "branch": "A1",
+      "source": "scrollprize/datasets/pherc1667-two-faced (MIT, Dec 6 release, 18 turns -7..+10)",
+      "scroll": "PHerc1667",
+      "volume_id": "20251217075048",
+      "volume_s3": "s3://vesuvius-challenge-open-data/PHerc1667/volumes/20251217075048-2.399um-0.2m-78keV-masked.zarr",
+      "zarr_level": 2,
+      "voxel_um": 9.596,
+      "energy_kev": 78.0,
+      "segments": ["pherc1667-two-faced (18 turns)"],
+      "train_cubes": 652,
+      "val_cubes": 60,
+      "train_z_range": [1440, 5792],
+      "val_z_range": [5984, 7040],
+      "sampling_weight_in_branch_a": 0.5
+    },
+    {
+      "branch": "A2",
+      "source": "Pre-GP2027 PHerc0009B segments (2025-05-10..11, standard .obj coordinate-warped transfer; zero learned tracer)",
+      "scroll": "PHerc0009B",
+      "volume_id": "20250521125136",
+      "volume_s3": "s3://vesuvius-challenge-open-data/PHerc0009B/volumes/20250521125136-8.640um-1.2m-116keV-masked.zarr",
+      "zarr_level": 0,
+      "voxel_um": 8.64,
+      "energy_kev": 116.0,
+      "segments": ["20250510172639", "20250510172804", "20250511200236"],
+      "train_cubes": 690,
+      "val_cubes": 60,
+      "train_z_range": [4320, 6560],
+      "val_z_range": [6624, 8048],
+      "sampling_weight_in_branch_a": 0.5
+    },
+    {
+      "branch": "B",
+      "source": "Unlabeled raw CT + classical 3D Structure Tensor (zero .tifxyz)",
+      "scroll": "PHerc0009B",
+      "volume_id": "20250521125136",
+      "volume_s3": "s3://vesuvius-challenge-open-data/PHerc0009B/volumes/20250521125136-8.640um-1.2m-116keV-masked.zarr",
+      "zarr_level": 0,
+      "voxel_um": 8.64,
+      "energy_kev": 116.0,
+      "segments": [],
+      "train_cubes": 156,
+      "val_cubes": 2,
+      "train_z_range": [256, 7936],
+      "val_z_range": [8064, 9344]
+    },
+    {
+      "branch": "B",
+      "source": "Unlabeled raw CT + classical 3D Structure Tensor (zero .tifxyz)",
+      "scroll": "PHerc0139",
+      "volume_id": "20250728140407",
+      "volume_s3": "s3://vesuvius-challenge-open-data/PHerc0139/volumes/20250728140407-9.362um-1.2m-113keV-masked.zarr",
+      "zarr_level": 0,
+      "voxel_um": 9.362,
+      "energy_kev": 113.0,
+      "segments": [],
+      "train_cubes": 311,
+      "val_cubes": 0,
+      "train_z_range": [384, 20480]
+    },
+    {
+      "branch": "B",
+      "source": "Unlabeled raw CT + classical 3D Structure Tensor (zero .tifxyz)",
+      "scroll": "PHerc0500P2",
+      "volume_id": "20250820143440",
+      "volume_s3": "s3://vesuvius-challenge-open-data/PHerc0500P2/volumes/20250820143440-9.362um-1.2m-113keV-masked.zarr",
+      "zarr_level": 0,
+      "voxel_um": 9.362,
+      "energy_kev": 113.0,
+      "segments": [],
+      "train_cubes": 139,
+      "val_cubes": 0,
+      "train_z_range": [1664, 6784]
+    },
+    {
+      "branch": "B",
+      "source": "Unlabeled raw CT + classical 3D Structure Tensor (zero .tifxyz)",
+      "scroll": "PHerc0814",
+      "volume_id": "20250804134230",
+      "volume_s3": "s3://vesuvius-challenge-open-data/PHerc0814/volumes/20250804134230-9.362um-1.2m-113keV-masked.zarr",
+      "zarr_level": 0,
+      "voxel_um": 9.362,
+      "energy_kev": 113.0,
+      "segments": [],
+      "train_cubes": 448,
+      "val_cubes": 0,
+      "train_z_range": [1152, 18944]
+    },
+    {
+      "branch": "B",
+      "source": "Unlabeled raw CT + classical 3D Structure Tensor (zero .tifxyz)",
+      "scroll": "PHerc0841",
+      "volume_id": "20250821151531",
+      "volume_s3": "s3://vesuvius-challenge-open-data/PHerc0841/volumes/20250821151531-9.366um-1.2m-113keV-masked.zarr",
+      "zarr_level": 0,
+      "voxel_um": 9.366,
+      "energy_kev": 113.0,
+      "segments": [],
+      "train_cubes": 98,
+      "val_cubes": 43,
+      "train_z_range": [384, 16256],
+      "val_z_range": [16512, 18560]
+    }
+  ],
+  "verified_geometry_benchmarks": {
+    "unseen_113kev_scroll_gt_median_surface_error_vox": 0.765,
+    "unseen_113kev_scroll_shuffled_offset_null_vox": 0.89,
+    "unseen_113kev_scroll_legacy_atlas15k_vox": 0.773,
+    "unseen_113kev_scroll_gt_normal_med_abs_cos": 0.9912,
+    "unseen_113kev_scroll_legacy_atlas15k_normal_med_abs_cos": 0.995,
+    "pherc1667_mid_sheet_normal_abs_cos": 0.9908,
+    "branch_b_val_st_norm_cos": 0.9904,
+    "void_band_mean": 0.0052,
+    "pherc0813_comparison_crop_void_band": 0.0058,
+    "branch_a_val_aff_margin": 0.7395,
+    "branch_a_val_same_aff": 0.9226,
+    "branch_a_val_diff_aff": 0.1831,
+    "branch_a_val_band_dice": 0.7652,
+    "ema_checkpoint_step": 600
+  }
+}

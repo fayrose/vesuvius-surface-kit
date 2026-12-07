@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vesuvius-surface-kit"
-version = "0.1.0"
-description = "MIT-licensed 3D papyrus layer separation (Atlas-Aff18 + C++17 3D Mutex Watershed + Normal-Bundle GASP + zero-warp .tifxyz unrolling), automatic .tifxyz air-gap repair, and before/after ink-diff hotspot detection for the Vesuvius Challenge"
+version = "1.1.0"
+description = "MIT-licensed 3D papyrus sheet geometry & layer separation (Clean-Aff18-Open v1.1 + C++17 3D Mutex Watershed + Normal-Bundle GASP + zero-warp .tifxyz unrolling), automatic .tifxyz air-gap repair, and before/after ink-diff hotspot detection for the Vesuvius Challenge"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -17,11 +17,13 @@ dependencies = [
     "numcodecs>=0.11",
     "safetensors>=0.4",
     "torch>=2.1",
+    "matplotlib>=3.8",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=7.4"]
 hf = ["huggingface-hub>=0.23", "timm>=0.9", "einops>=0.7"]
+train = ["zarr>=2.16,<3", "pyarrow>=14.0"]
 
 [project.scripts]
 vesuvius-separate-layers = "vesuvius_surface_toolkit.layer_separator_3d:main"

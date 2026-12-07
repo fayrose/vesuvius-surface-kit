@@ -29,5 +29,6 @@ jobs:
           python -W error::RuntimeWarning -m vesuvius_surface_toolkit.auto_enhance --self-test
           python -W error::RuntimeWarning -m vesuvius_surface_toolkit.ink_diff --self-test
           python -W error::RuntimeWarning -m vesuvius_surface_toolkit.benchmarks.bench_external_tifxyz --self-test
+          python -W error::RuntimeWarning -m vesuvius_surface_toolkit.models.clean_aff18_open --self-test
           python -W error::RuntimeWarning -m vesuvius_surface_toolkit.train_aff18 --self-test
           python -W error::RuntimeWarning -m vesuvius_surface_toolkit.eval_cubes --self-test

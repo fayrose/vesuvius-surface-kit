@@ -5,17 +5,17 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![Weights v1.1 (MIT): Hugging Face](https://img.shields.io/badge/Hugging%20Face-larlyssa%2Fvesuvius--clean--aff18--open%20(MIT)-yellow.svg)](https://huggingface.co/larlyssa/vesuvius-clean-aff18-open)
 
-**Open-source pure-MIT tools and GP2027-free 3D sheet-geometry weights to separate crushed papyrus wraps in X-ray CT scans and repair `.tifxyz` surface drift so hidden Ancient Greek ink becomes readable.**
+**Pure-MIT 3D sheet-geometry weights and surface tools to separate crushed papyrus wraps in X-ray CT scans and repair `.tifxyz` surface drift so hidden Ancient Greek ink becomes readable.**
 
 Two geometric problems still hide large amounts of text in virtually unwrapped Herculaneum scrolls:
 1. **Glued papyrus layers:** tightly crushed wraps touch in the CT scan, causing tracers to fuse neighboring sheets into tangled blobs or hairpin loops.
-2. **Air-gap surface drift:** unwrapped `.tifxyz` surfaces often wander off the papyrus into empty air gaps, blurring fibers and erasing letters.
+2. **Air-gap surface drift:** unwrapped `.tifxyz` surfaces wander off the papyrus into empty air gaps, blurring fibers and erasing letters.
 
-`vesuvius-surface-kit` v1.1 ships **`Clean-Aff18-Open v1.1`** — a **100% pure-MIT, 0% GP2027, 0% `ATLAS-15k`, 0% learned-tracer** 3D local sheet-geometry model (`26.8M` params, `107 MB` pure `safetensors`, zero external repo clones) — alongside our zero-dependency C++17 Full-3D Mutex Watershed solver (`layer_separator_3d`), isometric `.tifxyz` unroller (`sheet_unroller`), automatic air-gap surface snapper (`fix_airgaps`), and pure-CPU ink change mapper (`ink_diff`).
+`vesuvius-surface-kit` v1.1 ships **`Clean-Aff18-Open v1.1`** (`26.8M` params, `107 MB` pure `safetensors`, zero external repo clones) alongside a zero-dependency C++17 Full-3D Mutex Watershed solver (`layer_separator_3d`), isometric `.tifxyz` unroller (`sheet_unroller`), automatic air-gap surface snapper (`fix_airgaps`), and pure-CPU ink change mapper (`ink_diff`).
 
-![Clean-Aff18-Open v1.1 3D Sheet Geometry on Strictly Unseen 9.36 um PHerc0813](docs/images/hero_clean_aff18_open_v1_1.png)
+![Clean-Aff18-Open v1.1 3D Sheet Geometry and Layer Separation](docs/images/hero_clean_aff18_open_v1_1.png)
 
-### 6-Line Drop-In Quickstart (Zero External Clones)
+### 5-Line Drop-In Quickstart (Zero External Clones)
 
 ```bash
 pip install git+https://github.com/fayrose/vesuvius-surface-kit.git huggingface-hub
@@ -26,16 +26,16 @@ from vesuvius_surface_toolkit import predict_crop, save_preview_png
 
 ct_u8 = tifffile.imread("ct_crop.tif")           # raw uint8 [0..255], any (D, H, W) <= 256^3
 band_prob, normals, aff18 = predict_crop(ct_u8)  # auto-downloads 107 MB MIT safetensors (~0.15s/256^3 A100)
-save_preview_png(ct_u8, band_prob, normals, "preview.png")  # optional 1-line Raw CT | Clean Sheet Overlay + White Normal Arrows sanity PNG
+save_preview_png(ct_u8, band_prob, normals, "preview.png")  # optional Raw CT | Clean Sheet Overlay + White Normal Arrows PNG
 ```
 
-> **🏆 `$150k` 3D Ink Prize Compliance Checklist (`Clean-Aff18-Open v1.1`):**
+> **`$150k` 3D Ink Prize Compliance Checklist (`Clean-Aff18-Open v1.1`):**
 > - [x] **0% GP2027 data** — neither top-1/3 Z nor bottom-2/3 Z of any GP2027 reserved scroll
-> - [x] **0% `ATLAS-15k` & 0% `AtlasMiniH`** — initialized strictly from official ScrollPrize DINOvol `305k` (`scrollprize/dinovol_ps8_9.6um_101626`)
+> - [x] **0% `ATLAS-15k` & 0% `AtlasMiniH`** — initialized from official ScrollPrize DINOvol `305k` (`scrollprize/dinovol_ps8_9.6um_101626`)
 > - [x] **0% learned-tracer meshes** — zero `surface_m7`, `lasagna`, `s1_banner`, `auto_grown`, or `z_dbg_gen` cubes
 > - [x] **`<= 256³` single-crop inference** — runs purely inside one local CT crop with zero external segmentation
-> - [x] **100% Pure MIT code + weights** — pure `safetensors` (`107 MB`, zero pickle, zero external clones; see [`PROVENANCE.md`](PROVENANCE.md) for DINOvol `101626` upstream HF tag note)
-> - [x] **Full auditable provenance & open-bucket scripts** — [`PROVENANCE.md`](PROVENANCE.md), [`provenance.json`](provenance.json), and standalone MIT dataset-builder + cleaned DDP trainer included
+> - [x] **Pure-MIT code & `safetensors` weights** (`107 MB`, zero pickle; see [`PROVENANCE.md`](PROVENANCE.md) for DINOvol `101626` HF tag note)
+> - [x] **Full audit trail & open-bucket scripts** — [`PROVENANCE.md`](PROVENANCE.md), [`provenance.json`](provenance.json), dataset-builder & cleaned DDP trainer included
 
 ---
 
@@ -43,61 +43,58 @@ save_preview_png(ct_u8, band_prob, normals, "preview.png")  # optional 1-line Ra
 
 | Tool | Problem It Solves | Key Result |
 |---|---|---|
-| **1. `Clean-Aff18-Open v1.1`** (`predict_crop`, `predict_volume`) — **NEW (MIT)** | Need a GP2027-free, zero-`ATLAS-15k` 3D geometry model (`band_prob`, `normals`, `aff18`) with zero external clones | **`0.765` vox** unseen `113 keV` scroll GT median surface error (`-14.0%` vs null `0.890`, matching legacy `ATLAS-15k` `0.773`); `med\|cos\| = 0.9912` (legacy `0.995`); **`void_band = 0.0052`**; `~0.15 s` / `256³` crop (A100) |
+| **1. `Clean-Aff18-Open v1.1`** (`predict_crop`, `predict_volume`) — **NEW (MIT)** | GP2027-free, zero-`ATLAS-15k` 3D geometry model (`band_prob`, `normals`, `aff18`) with zero external clones | **`0.765` vox** unseen `113 keV` scroll GT median surface error (`-14.0%` vs null `0.890`, matching legacy `ATLAS-15k` `0.773`); `med\|cos\| = 0.9912` (legacy `0.995`); **`void_band = 0.0052`**; `~0.15 s` / `256³` (A100) |
 | **2. 3D Sheet Separation & Unrolling** (`layer_separator_3d`, `sheet_unroller`) | Crushed papyrus wraps touch and fuse into unreadable tangles | Zero-dep C++17 Full-3D Mutex Watershed (`~0.23 s` / `128³` CPU); **10× fewer glued-sheet merges** than 3D CC at matched coverage; **8×–53× more ink area** unrolled on unseen `Scroll 1` |
-| **3. Air-Gap Surface Snap** (`fix_airgaps`) | Existing `.tifxyz` meshes drift off the papyrus into dark voids | **3.3×–6.3× less off-sheet void** on real unmodified community pages (`~15–30 s`/GPU); reveals missing letters verified by independent frozen `Reader V4` |
+| **3. Air-Gap Surface Snap** (`fix_airgaps`) | Existing `.tifxyz` meshes drift off the papyrus into dark voids | **3.3×–6.3× less off-sheet void** on real community pages (`~15–30 s`/GPU); reveals missing letters verified by frozen `Reader V4` |
 | **4. Ink Change Maps** (`ink_diff`) | Hard to tell if a surface or model tweak revealed real ink or noise | Pure-CPU Red/Green ink diff maps + physical-micron hotspot ranking (`<0.5 s`) |
 
-> **License & Data Provenance Boundary:**
-> - **v1.1 `Clean-Aff18-Open` (Recommended — 100% Pure MIT, GP2027-free):** All code in this repository AND the [`larlyssa/vesuvius-clean-aff18-open`](https://huggingface.co/larlyssa/vesuvius-clean-aff18-open) weights (`clean_aff18_open_v1_1.safetensors`) are **MIT**, trained with **0% GP2027**, **0% `ATLAS-15k`**, **0% `AtlasMiniH`**, and **0% learned-tracer meshes**. Full machine-readable chain of custody: [`PROVENANCE.md`](PROVENANCE.md) & [`provenance.json`](provenance.json).
-> - **v1.0 `Atlas-Aff18` (Legacy optional weights — `CC BY-NC 4.0`):** Remains supported for reproducibility at [`larlyssa/vesuvius-atlas-aff18`](https://huggingface.co/larlyssa/vesuvius-atlas-aff18) (fine-tuned from `Qualzz20/atlas-mini-h` on `Qualzz20/ATLAS-15k`).
+> **License boundary:** All code in this repo and [`larlyssa/vesuvius-clean-aff18-open`](https://huggingface.co/larlyssa/vesuvius-clean-aff18-open) v1.1 weights are **MIT** (see [`PROVENANCE.md`](PROVENANCE.md) for the upstream DINOvol `101626` HF license-tag note). Legacy v1.0 [`larlyssa/vesuvius-atlas-aff18`](https://huggingface.co/larlyssa/vesuvius-atlas-aff18) weights (`ATLAS-15k` / `AtlasMiniH`) remain separately hosted under **CC BY-NC 4.0**.
 
 ---
 
-## 1. `Clean-Aff18-Open v1.1`: Geometry Benchmarks & Chain-of-Custody
+## 1. `Clean-Aff18-Open v1.1`: Geometry Benchmarks & Provenance
 
-For volumes larger than `256³`, `predict_crop(ct_u8)` (or `predict_volume(ct_u8, tile_size=128, stride=96)`) automatically runs Hann-blended overlapping tiles with hemisphere-aligned unsigned normal blending.
+For volumes larger than `256³`, `predict_crop(ct_u8)` (or `predict_volume(ct_u8, tile_size=128, stride=96)`) runs Hann-blended overlapping tiles with hemisphere-aligned unsigned normal blending.
 
-### Benchmark: Geometry-Only Accuracy (`Clean-Aff18-Open v1.1` MIT vs. Legacy `ATLAS-15k`)
+### Geometry-Only Benchmarks (Held-Out Public Scrolls, `0` Eval Train Cubes)
 
-Evaluated on strictly held-out public `113 keV` scroll ground-truth surfaces (zero training cubes from eval scrolls), `PHerc1667` mid-sheet val, and unlabeled Branch B `113/116 keV` classical Structure Tensor val:
-
-| Metric | Shuffled-Offset Null | Legacy `ATLAS-15k` Model (`CC BY-NC`) | **`Clean-Aff18-Open v1.1` (Pure MIT)** |
+| Metric | Shuffled-Offset Null | Legacy `ATLAS-15k` (`CC BY-NC`) | **`Clean-Aff18-Open v1.1` (MIT)** |
 |---|---:|---:|---:|
 | **Unseen `113 keV` Scroll GT Median Surface Error (vox) ↓** | `0.890` | `0.773` | **`0.765`** (`-14.0%` vs null; matches `ATLAS-15k`) |
 | **Unseen `113 keV` Scroll GT Normal `med\|cos\|` ↑** | — | **`0.995`** | `0.9912` |
 | **`PHerc1667` Mid-Sheet Normal `\|cos\|` ↑** | — | — | **`0.9908`** |
 | **Branch B Unlabeled `113/116 keV` ST Normal `\|cos\|` ↑** | — | — | **`0.9904`** |
-| **Air-Void `band_prob` (`void_band`) ↓** | — | `0.0471` (`PHerc0813` crop) | **`0.0052`** benchmark mean (`0.0058` on `PHerc0813` crop — **8.1× cleaner**) |
+| **Air-Void `band_prob` (`void_band`) ↓** | — | `0.0471` (`PHerc0813` crop) | **`0.0052`** mean (`0.0058` on `PHerc0813` — **8.1× cleaner**) |
 | **18-ch Same-Sheet Affinity Margin (`same - diff`) ↑** | — | — | **`0.7395`** (`same = 0.9226`, `diff = 0.1831`) |
 | **Params / Size / Latency (`256³`, A100)** | — | `66.0M` · `270 MB` | **`26.8M` · `107 MB` · `~0.15 s`** |
 
-### Chain-of-Custody Provenance Table (Open-Data Compliance)
+**Honest scope:** `n_unit` is supervised on **both** `113/116 keV` scrolls (Branch B classical 3D Structure Tensor + Branch A2) and `PHerc1667` (Branch A1), whereas `band_prob`, `gap_prob`, and `aff18` are supervised strictly by **Branch A** (`PHerc1667` + pre-GP2027 `PHerc0009B`, 50/50 scroll-balanced). On unseen `113 keV` compressed cores, short-range (`r=2,4`) repulsion can be softer and compressed bundles can partially merge; tune `LayerSeparatorConfig(band_thr, rep_boost)` on a validation crop for new scan geometries.
 
-Full auditable provenance (**`2,659` total `128³` cubes**) and unique `(scroll, volume_id, segment_id, Z range)` breakdown are published in [`PROVENANCE.md`](PROVENANCE.md) and [`provenance.json`](provenance.json):
+<details>
+<summary><b>Auditable Open-Bucket Lineage (`2,659` Cubes — Full Table in <code>PROVENANCE.md</code> &amp; <code>provenance.json</code>)</b></summary>
 
 | Component | Exact Open Source | Train / Val Cubes | Compliance Verification |
 |---|---|---:|---|
-| **Pretrained Backbone** | Official ScrollPrize DINOvol `scrollprize/dinovol_ps8_9.6um_101626` (`teacher_305k.pt`) | — | **0% `AtlasMiniH`** *(MIT inferred from ScrollPrize `dinovol`; see [`PROVENANCE.md`](PROVENANCE.md))* |
-| **Branch A1 (`50%` Branch A mass)** | `scrollprize/datasets/pherc1667-two-faced` (Dec 6 release, 18 turns, `PHerc1667` L2 `9.596 µm`) | `652` / `60` | **0% GP2027 · 0% learned tracer** |
-| **Branch A2 (`50%` Branch A mass)** | 3 pre-GP2027 `PHerc0009B` segments (`20250510172639`, `20250510172804`, `20250511200236`, timestamped `2025-05-10..11`, standard `.obj` warp onto `8.64 µm 116 keV`) | `690` / `60` | **Pre-GP2027 segments (`2025-05-10..11`) · 0% learned tracer** |
+| **Pretrained Backbone** | ScrollPrize DINOvol `scrollprize/dinovol_ps8_9.6um_101626` (`teacher_305k.pt`) | — | **0% `AtlasMiniH`** *(MIT inferred from ScrollPrize `dinovol`; see [`PROVENANCE.md`](PROVENANCE.md))* |
+| **Branch A1 (`50%` A)** | `scrollprize/datasets/pherc1667-two-faced` (Dec 6 release, 18 turns, `PHerc1667` L2 `9.596 µm`) | `652` / `60` | **0% GP2027 · 0% learned tracer** |
+| **Branch A2 (`50%` A)** | 3 pre-GP2027 `PHerc0009B` segments (`20250510172639`, `20250510172804`, `20250511200236`, timestamped `2025-05-10..11`, `.obj` warp onto `8.64 µm 116 keV`) | `690` / `60` | **Pre-GP2027 segments (`2025-05-10..11`) · 0% learned tracer** |
 | **Branch B (Unlabeled CT)** | Raw non-GP2027 native `113/116 keV` CT (`PHerc0009B` 156/2, `PHerc0139` 311, `PHerc0500P2` 139, `PHerc0814` 448, `PHerc0841` 98/43) | `1,152` / `45` | **ZERO `.tifxyz` · Classical 3D Structure Tensor only (`w_aff_same_st = 0.0`)** |
 | **Hard Exclusions** | GP2027 reserved scrolls (top-1/3 & bottom-2/3 Z), `ATLAS-15k`, `AtlasMiniH`, `surface_m7`/`lasagna`/`s1_banner`/`auto_grown`/`z_dbg_gen`, held-out scrolls (`PHerc0172`, `PHerc0211`, `PHerc0306B`, `PHerc0343`, `PHerc0343P`, `PHerc0813`, `PHerc1218`, `PHercMAN5`) | **`0` / `0`** | **Verified `0` cubes (`margin >= 64` vox AABB & train/val disjointness)** |
 
-> **Honest Scope Disclosure:** `n_unit` is supervised on **both** `113/116 keV` scrolls (Branch B classical 3D Structure Tensor + Branch A2) and `PHerc1667` (Branch A1), achieving `st_norm_cos = 0.9904`, unseen `113 keV` scroll GT `med|cos| = 0.9912` (vs legacy `ATLAS-15k` `0.995`), and `PHerc1667` mid-sheet `0.9908`. Meanwhile, `band_prob`, `gap_prob`, and `aff18` (`aff_margin = 0.7395`, `diff_aff = 0.1831`, `void_band = 0.0052`) are supervised strictly by **Branch A** (`PHerc1667` + pre-GP2027 `PHerc0009B`, 50/50 scroll-balanced). On unseen `113 keV` scans with different sheet spacing or tightly compressed cores, short-range (`r=2,4`) repulsion can be softer than in-domain `PHerc0009B`/`PHerc1667` and compressed bundles can show partial merges; tune `LayerSeparatorConfig(band_thr, rep_boost)` on a validation crop when adapting to a new scan geometry.
+</details>
 
 ---
 
 ## 2. Separating Glued Papyrus Layers (`layer_separator_3d` + `sheet_unroller`)
 
-**How it works:** Multi-scale 3D affinity models (`Clean-Aff18-Open v1.1` MIT or legacy `Atlas-Aff18`) predict **18 local pairwise links** per voxel (`3` short-range attractive links along the same sheet + `15` medium/long-range `2–8` voxel repulsive links pushing adjacent wraps apart). Our zero-dependency C++17 Full-3D Mutex Watershed solver (`layer_separator_3d`) turns those affinities into separated individual sheets in **`~0.23 s` per `128³` cube on CPU**, and `sheet_unroller` exports zero-warp isometric `.tifxyz` pages.
+Multi-scale 3D affinity models (`Clean-Aff18-Open v1.1` MIT or legacy `Atlas-Aff18`) predict **18 local pairwise links** per voxel (`3` attractive along the same sheet + `15` medium/long-range `2–8` voxel repulsive links pushing adjacent wraps apart). Our zero-dependency C++17 Full-3D Mutex Watershed solver turns those affinities into separated individual sheets in **`~0.23 s` per `128³` cube on CPU**, and `sheet_unroller` exports isometric `.tifxyz` pages.
 
 ![Separating Crushed Papyrus Layers in 3D X-Ray Scans](docs/images/hero_1_layer_separation.png)
 
 ![Blind 3D Unrolling Through Crushed Papyrus to Readable Ancient Greek](docs/images/hero_1b_unrolled_greek_pages.png)
 
 <details>
-<summary><b>v1.0 Controlled Multi-Model Ablation (`N=110` Public `ATLAS-15k` Cubes & 4-Scroll Blind Unrolling)</b></summary>
+<summary><b>v1.0 Controlled Multi-Model Ablation (`N=110` Public `ATLAS-15k` Cubes &amp; 4-Scroll Blind Unrolling)</b></summary>
 
 Evaluated on `110` held-out public `ATLAS-15k` multi-sheet cubes (`79 PHerc1447`, `18 PHerc0846A`, `13 PHerc0211`, calibrated on a separate dev split) using `vesuvius-eval-cubes` (VOI in nats, lower is better):
 
@@ -111,7 +108,7 @@ Evaluated on `110` held-out public `ATLAS-15k` multi-sheet cubes (`79 PHerc1447`
 | `Atlas-Emb16` (40k views, learned 16-d embeddings) + Mutex | `0.49` | `0.960` | `0.081` | `0.023` | `0.102` |
 | **`Atlas-Aff18` (40k views, single-pass) + Full-3D Mutex** | **`0.49`** | **`0.967`** | **`0.057`** | **`0.016`** | **`0.072`** |
 
-Blind 3D scroll unrolling from raw CT with zero manual seeds (compared against `AtlasMiniH` 2D CC+GASP; ink scored by frozen external **`Reader V4`**, `DomRusso2/reader-v4`):
+Blind 3D scroll unrolling from raw CT with zero manual seeds (vs `AtlasMiniH` 2D CC+GASP; ink scored by frozen external **`Reader V4`**, `DomRusso2/reader-v4`):
 
 | Public Scroll ROI | Wraps / Clean Area ↑ | Hairpins ↓ | `Reader V4` Peak ↑ | Readable Ink Area (`V4 > 0.5`) ↑ | CPU Solve* |
 |---|---|---:|---:|---:|---:|
@@ -127,7 +124,7 @@ Blind 3D scroll unrolling from raw CT with zero manual seeds (compared against `
 
 ## 3. Fixing Air-Gap Surface Drift (`fix_airgaps`)
 
-`vesuvius-fix-airgaps` runs a `<0.5 s` pure-CPU geometry & metadata scale check (matching `ScrollPrize/villa` PR #2686's `±10%` guard), then non-destructively snaps drifted pockets back onto the **same** papyrus sheet using (1) a single-lobe non-valley corridor, (2) an opposite-wrap cliff guard, and (3) multiscale (`4× → 2× → 1×`) slope-limited smoothing (`--max-slope 0.10`) so 17-slice ink detectors stay crisp and smudge-free.
+`vesuvius-fix-airgaps` runs a `<0.5 s` pure-CPU geometry & metadata scale check (matching `ScrollPrize/villa` PR #2686's `±10%` guard), then non-destructively snaps drifted pockets back onto the **same** papyrus sheet using a single-lobe non-valley corridor, an opposite-wrap cliff guard, and multiscale (`4× → 2× → 1×`) slope-limited smoothing (`--max-slope 0.10`) so 17-slice ink detectors stay sharp.
 
 ![Automatic Air-Gap Repair Across Unwrapped Public Scrolls](docs/images/hero_2_fix_airgaps.png)
 
@@ -143,14 +140,14 @@ Blind 3D scroll unrolling from raw CT with zero manual seeds (compared against `
 
 ## 4. Before/After Ink Change Maps (`vesuvius-ink-diff`)
 
-A pure-CPU helper (`<0.5 s`, no GPU) to verify any surface repair, unrolling method, or model change via Red/Green change maps and physical-micron hotspot ranking (`--voxel-um`, `--dz-map`).
+Pure-CPU helper (`<0.5 s`, no GPU) to verify any surface repair, unrolling method, or model change via Red/Green change maps and physical-micron hotspot ranking (`--voxel-um`, `--dz-map`).
 
 ---
 
 ## Install, Usage & Technical Reference
 
 <details>
-<summary><b>Quick Install (`Clean-Aff18-Open v1.1` Pure MIT — Zero External Clones!)</b></summary>
+<summary><b>Quick Install &amp; Offline Weights</b></summary>
 
 ```bash
 git clone https://github.com/fayrose/vesuvius-surface-kit.git
@@ -161,10 +158,10 @@ pip install -e ".[hf]"
 bash csrc/build_layer_separator_3d.sh --test
 ```
 
-`predict_crop(ct_u8)` automatically downloads the `107 MB` pure-MIT `clean_aff18_open_v1_1.safetensors` from [`larlyssa/vesuvius-clean-aff18-open`](https://huggingface.co/larlyssa/vesuvius-clean-aff18-open) — **no external `atlas-mini-h` or `dinovol` clone, no `timm`, no `einops`, and no 2.6 GB base download required**.
+`predict_crop(ct_u8)` auto-downloads `clean_aff18_open_v1_1.safetensors` (`107 MB`, pure MIT) from [`larlyssa/vesuvius-clean-aff18-open`](https://huggingface.co/larlyssa/vesuvius-clean-aff18-open) — no external repo clones, no `timm`/`einops`, and no 2.6 GB base download required.
 
-For offline runs:
 ```bash
+# Offline setup
 hf download larlyssa/vesuvius-clean-aff18-open clean_aff18_open_v1_1.safetensors --local-dir ./weights
 export CLEAN_AFF18_OPEN_CKPT="$(pwd)/weights/clean_aff18_open_v1_1.safetensors"
 export HF_HUB_OFFLINE=1
@@ -173,10 +170,10 @@ export HF_HUB_OFFLINE=1
 </details>
 
 <details>
-<summary><b>Python API Examples (`Clean-Aff18-Open v1.1`, Mutex Watershed, Air-Gap Snap & Ink Diff)</b></summary>
+<summary><b>Python API Examples (`Clean-Aff18-Open v1.1`, Mutex Watershed, Air-Gap Snap &amp; Ink Diff)</b></summary>
 
 ```python
-# 1. Clean-Aff18-Open v1.1 (5-line drop-in geometry + C++17 3D Mutex Watershed)
+# 1. Clean-Aff18-Open v1.1 + C++17 3D Mutex Watershed
 import tifffile
 from vesuvius_surface_toolkit import (
     LayerSeparatorConfig, UnrollConfig, export_labels_to_tifxyz,
@@ -220,13 +217,13 @@ annotated_rgb = annotate_hotspots_rgb(diff_rgb, report["hotspots"])
 </details>
 
 <details>
-<summary><b>CLI Commands & Reproducing `Clean-Aff18-Open v1.1` From Open Buckets</b></summary>
+<summary><b>CLI Commands &amp; Open-Bucket Training Scripts</b></summary>
 
 ```bash
-# Optional: install builder dependencies (`zarr`, `pyarrow`; also requires `aws` CLI on PATH)
+# Optional builder deps (`zarr`, `pyarrow`; also requires `aws` CLI on PATH)
 pip install -e ".[train]"
 
-# Reproduce Clean-Aff18-Open v1.1 dataset from open S3 buckets + pherc1667-two-faced parquet
+# Build open-bucket dataset from public S3 Zarrs + pherc1667-two-faced parquet
 python -m vesuvius_surface_toolkit.training.build_clean_aff18_open \
     --out-dir ./clean_aff18_open_cache \
     --two-faced-parquet ./pherc1667_two_faced.parquet
@@ -247,7 +244,7 @@ vesuvius-ink-diff before_ink.png after_ink.png --black-on-white --voxel-um 9.362
 </details>
 
 <details>
-<summary><b>Technical Specs, 18-Channel Affinity Layout & Honest Limits</b></summary>
+<summary><b>Technical Specs, 18-Channel Affinity Layout &amp; Honest Limits</b></summary>
 
 - **Raw `uint8 [0..255]` CT convention:** Always pass raw `uint8 [0..255]` (or `uint16`, auto-scaled). Passing `[0..1]` or `[-1..1]` normalized floats raises a `ValueError` guard to prevent silent collapse.
 - **18-channel affinity layout (`0` = different sheets, `1` = same sheet):** `ch 0..2` attractive `(0,0,1),(0,1,0),(1,0,0)`; `ch 3..4, 6..9` core XY repulsive `(0,0,2),(0,2,0),(0,0,4),(0,4,0),(0,3,3),(0,3,-3)`; `ch 5, 10..17` extra 3D Z & long-range repulsive `(2,0,0),(4,0,0),(2,0,3),(0,0,8),(0,8,0),(0,6,6),(0,6,-6),(8,0,0),(0,4,-7)`.
@@ -256,7 +253,7 @@ vesuvius-ink-diff before_ink.png after_ink.png --black-on-white --voxel-um 9.362
 </details>
 
 <details>
-<summary><b>Running Tests (CI & Self-Tests)</b></summary>
+<summary><b>Running Tests (CI &amp; Self-Tests)</b></summary>
 
 ```bash
 bash csrc/build_layer_separator_3d.sh --test

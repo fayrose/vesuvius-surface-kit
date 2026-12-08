@@ -1236,3 +1236,325 @@ def test_fix_airgaps_backported_corridor_mask_ckpt_bounds_and_audit(tmp_path: Pa
         ae.main()
     assert ex2.value.code == 2
     assert not (out_sc / "repaired_tifxyz").exists()
+
+
+def test_bicubic_hermite_parity_holes_lobe_and_tile_prob_cache_disk_spill(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Verify Hermite bicubic interpolation, hole handling, return_lobe=True, and disk-spilled _TileProbCache parity."""
+    from vesuvius_surface_toolkit import auto_enhance as ae
+
+    # 1. Cubic polynomial reproduction & hole isolation (no -1.0 bleed from invalid vertices)
+    H, W = 8, 8
+    rr, cc = np.indices((H, W), dtype=np.float32)
+    x_g = 10.0 + 4.0 * cc + 0.05 * cc**2
+    y_g = 20.0 + 4.0 * rr - 0.04 * rr**2
+    z_g = 30.0 + 0.5 * cc - 0.3 * rr + 0.02 * rr * cc
+    ok_g = np.ones((H, W), dtype=bool)
+    rq, cq = np.meshgrid(
+        np.linspace(0.0, float(H - 1), (H - 1) * 4 + 1, dtype=np.float32),
+        np.linspace(0.0, float(W - 1), (W - 1) * 4 + 1, dtype=np.float32),
+        indexing="ij",
+    )
+    xq, yq, zq, okq = ae._bicubic_hermite_sample_surface(x_g, y_g, z_g, ok_g, rq, cq)
+    assert okq.all()
+    # Bilinear surfaces are exact everywhere (including one-sided border cells); quadratics are exact on interior cells
+    interior = (rq >= 1.0) & (rq <= float(H - 2)) & (cq >= 1.0) & (cq <= float(W - 2))
+    assert np.allclose(xq[interior], (10.0 + 4.0 * cq + 0.05 * cq**2)[interior], atol=1e-3)
+    assert np.allclose(yq[interior], (20.0 + 4.0 * rq - 0.04 * rq**2)[interior], atol=1e-3)
+    assert np.allclose(zq, 30.0 + 0.5 * cq - 0.3 * rq + 0.02 * rq * cq, atol=1e-3)
+
+    # Interior hole masks only incident cells and never bleeds -1.0 into valid cells
+    ok_h = ok_g.copy()
+    ok_h[3, 4] = False
+    xh_in = np.where(ok_h, x_g, -1.0).astype(np.float32)
+    yh_in = np.where(ok_h, y_g, -1.0).astype(np.float32)
+    zh_in = np.where(ok_h, z_g, -1.0).astype(np.float32)
+    xh, yh, zh, okh = ae._bicubic_hermite_sample_surface(xh_in, yh_in, zh_in, ok_h, rq, cq)
+    assert not okh[3 * 4, 4 * 4]
+    assert okh[0, 0] and okh[-1, -1]
+    assert np.all(xh[okh] >= 9.0) and np.all(yh[okh] >= 19.0) and np.all(zh[okh] >= 25.0)
+
+    # Optional C++ vc_reader parity check when vc_reader is installed
+    try:
+        from vc_reader import tifxyz as vc_tifxyz
+        import tifffile
+    except ImportError:
+        vc_tifxyz = None
+    if vc_tifxyz is not None:
+        m_dir = tmp_path / "hermite_parity_mesh"
+        m_dir.mkdir()
+        tifffile.imwrite(m_dir / "x.tif", xh_in)
+        tifffile.imwrite(m_dir / "y.tif", yh_in)
+        tifffile.imwrite(m_dir / "z.tif", zh_in)
+        tifffile.imwrite(m_dir / "mask.tif", np.where(ok_h, 255, 0).astype(np.uint8))
+        (m_dir / "meta.json").write_text('{"scale": [0.25, 0.25]}', encoding="utf-8")
+        surf = vc_tifxyz.read(m_dir)
+        pts_cpp, ok_cpp = surf.points_at(rq, cq, interpolation="bicubic")
+        both = okh & np.asarray(ok_cpp, dtype=bool)
+        assert both.any()
+        err = np.sqrt((xh[both] - pts_cpp[both, 0]) ** 2 + (yh[both] - pts_cpp[both, 1]) ** 2 + (zh[both] - pts_cpp[both, 2]) ** 2)
+        assert float(err.max()) < 0.02, f"Hermite vs vc_reader max_err={float(err.max()):.4f} vx"
+
+    # 2. compute_non_valley_corridor(return_lobe=True) invariants & backwards compatibility
+    z_ax = np.arange(-8, 9, dtype=np.float32)[:, None, None]
+    b_stack = np.broadcast_to(np.exp(-0.5 * ((z_ax - 2.0) / 1.5) ** 2), (17, 32, 32)).astype(np.float32).copy()
+    dz3, lo3, hi3 = compute_non_valley_corridor(b_stack, max_off=8)
+    dz5, lo5, hi5, lob_lo, lob_hi = compute_non_valley_corridor(b_stack, max_off=8, return_lobe=True)
+    assert np.array_equal(dz3, dz5) and np.array_equal(lo3, lo5) and np.array_equal(hi3, hi5)
+    assert (lob_lo <= lo5 + 1e-5).all() and (hi5 <= lob_hi + 1e-5).all()
+    assert (lob_lo <= 1e-5).all() and (lob_hi >= -1e-5).all()
+
+    # 3. _TileProbCache disk spill at scale (64 tiles, ram_limit=16, max_open_mmaps=8) matches all-RAM and cleans temp dir
+    rng = np.random.default_rng(42)
+    tiles_scale = [rng.random((32, 32, 32), dtype=np.float32) for _ in range(64)]
+    xq_c = np.linspace(2.0, 24 * 63 + 28.0, 128, dtype=np.float32)[None, :].repeat(32, axis=0)
+    yq_c = np.linspace(2.0, 29.0, 32, dtype=np.float32)[:, None].repeat(128, axis=1)
+    zq_c = np.full_like(xq_c, 15.5)
+    m_c = np.ones((32, 128), dtype=bool)
+    vol_sc = (32, 32, 24 * 63 + 32)
+    spill_root = tmp_path / "spill_root"
+    with ae._TileProbCache(ram_limit=64, side=32) as tc_ram, ae._TileProbCache(ram_limit=16, side=32, max_open_mmaps=8, spill_parent=spill_root) as tc_disk:
+        for ti, arr in enumerate(tiles_scale):
+            tc_ram.add(0, 0, 24 * ti, arr)
+            tc_disk.add(0, 0, 24 * ti, arr)
+        disk_dir = tc_disk.spill_dir
+        assert disk_dir is not None and disk_dir.parent == spill_root and disk_dir.is_dir()
+        assert tc_disk.spilled_tiles == 48 and tc_disk.spilled_bytes == 48 * 32 * 32 * 32
+        assert len(list(disk_dir.glob("*.u8"))) == 48
+        b_ram, c_ram = ae._sample_b_from_tile_cache(xq_c, yq_c, zq_c, m_c, 1.0, vol_sc, tc_ram, side=32, ray_m=2)
+        b_disk, c_disk = ae._sample_b_from_tile_cache(xq_c, yq_c, zq_c, m_c, 1.0, vol_sc, tc_disk, side=32, ray_m=2)
+        assert np.array_equal(c_ram, c_disk) and c_ram.all()
+        assert np.allclose(b_ram, b_disk, atol=1e-5)  # RAM & disk both store exact uint8 -> bit-identical
+        assert len(tc_disk._mmap_lru) <= 8
+    assert not disk_dir.exists()
+
+    # 4. Disk-space guard: warns once when free < 5 GiB, raises ENOSPC and cleans spill dir when free < 1 GiB
+    import errno
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(ae.shutil, "disk_usage", lambda p: SimpleNamespace(total=10 * 1024**3, used=7 * 1024**3, free=3 * 1024**3))
+    with ae._TileProbCache(ram_limit=0, side=16, spill_parent=spill_root, disk_check_interval=1) as tc_warn:
+        tc_warn.add(0, 0, 0, np.zeros((16, 16, 16), dtype=np.float32))
+        tc_warn.add(0, 0, 16, np.zeros((16, 16, 16), dtype=np.float32))
+    err_txt = capsys.readouterr().err
+    assert err_txt.count("WARNING: low free disk space") == 1 and "--cache-dir" in err_txt
+
+    monkeypatch.setattr(ae.shutil, "disk_usage", lambda p: SimpleNamespace(total=10 * 1024**3, used=95 * 1024**2, free=512 * 1024**2))
+    spill_fail_dir: list[Path | None] = [None]
+    with pytest.raises(OSError) as ex_enospc:
+        with ae._TileProbCache(ram_limit=0, side=16, spill_parent=spill_root) as tc_enospc:
+            try:
+                tc_enospc.add(0, 0, 0, np.zeros((16, 16, 16), dtype=np.float32))
+            finally:
+                spill_fail_dir[0] = tc_enospc.spill_dir
+    assert ex_enospc.value.errno == errno.ENOSPC
+    assert spill_fail_dir[0] is not None and not spill_fail_dir[0].exists()
+
+
+def test_damp_stored_offsets_scan_edge_oob_anti_overdamping_vcross_and_report_schema(tmp_path: Path, monkeypatch) -> None:
+    """Exercise Phase 2 cascade OOB, strip parity, holes, chord valley guard, --uv-step, --zarr-level, and JSON schema."""
+    import json
+    import tifffile
+    from vesuvius_surface_toolkit import auto_enhance as ae
+
+    # 1. Phase 2 scan-edge OOB cascade test: zeroing one 4x4 block creates a NEW Hermite OOB overshoot next door!
+    H_c, W_c = 6, 26
+    rrc, ccc = np.indices((H_c, W_c), dtype=np.float32)
+    x_c = 8.0 + ccc * 4.0
+    y_c = 8.0 + rrc * 6.0
+    z_c = np.full((H_c, W_c), 0.05, dtype=np.float32)
+    ok_c = np.ones((H_c, W_c), dtype=bool)
+    in_scan_c = np.ones((H_c, W_c), dtype=bool)
+    # Initial dip at cell [2, 3] (col 1=+6, cols 2-3=0, cols 4..25=+6). Zeroing cols 1..4 drops col 4 to 0 while
+    # col 5 stays +6, creating a new negative Hermite dip in cell [3, 4], cascading >= 10 zeroing passes!
+    dz_casc = np.zeros((H_c, W_c), dtype=np.float32)
+    dz_casc[:, 1] = 6.0
+    dz_casc[:, 4:] = 6.0
+    H_cn, W_cn = (H_c - 1) * 4 + 1, (W_c - 1) * 4 + 1
+    rqc, cqc = np.meshgrid(
+        np.linspace(0.0, float(H_c - 1), H_cn, dtype=np.float32),
+        np.linspace(0.0, float(W_c - 1), W_cn, dtype=np.float32),
+        indexing="ij",
+    )
+    _, _, z_pre_c, _ = ae._bicubic_hermite_sample_surface(x_c, y_c, z_c + dz_casc, ok_c, rqc, cqc)
+    assert float(z_pre_c.min()) < 0.0, "Synthetic cascade must produce Hermite OOB overshoot < 0"
+    b_flat_c = np.full((17, H_cn, W_cn), 0.85, dtype=np.float32)
+    val_cn = np.ones((H_cn, W_cn), dtype=bool)
+    # max_quality_iters=0, max_hard_iters=0 -> Phase 2 immediately zeroes cascading 4x4 blocks until clean!
+    dz_hc, _, st_hc = ae._damp_stored_offsets(
+        dz_casc,
+        x_orig=x_c, y_orig=y_c, z_orig=z_c,
+        nx_orig=np.zeros_like(x_c), ny_orig=np.zeros_like(x_c), nz_orig=np.ones_like(x_c),
+        ok_orig=ok_c, in_scan_v=in_scan_c,
+        nx_nat=np.zeros((H_cn, W_cn), dtype=np.float32),
+        ny_nat=np.zeros((H_cn, W_cn), dtype=np.float32),
+        nz_nat=np.ones((H_cn, W_cn), dtype=np.float32),
+        b_stack=b_flat_c,
+        lobe_lo=np.full((H_cn, W_cn), -8.0, dtype=np.float32),
+        lobe_hi=np.full((H_cn, W_cn), 8.0, dtype=np.float32),
+        valid=val_cn, max_off=8, valley_thr=0.20, level_scale=1.0,
+        vol_max_l0=(63.0, 127.0, 127.0),
+        max_quality_iters=0, max_hard_iters=0,
+    )
+    assert st_hc["hard_oob_iters"] >= 8, f"Expected multi-step Phase 2 cascade, got {st_hc['hard_oob_iters']} iters"
+    assert st_hc["hard_bounds_clean"] is True and st_hc["residual_oob_violations"] == 0
+    _, _, z_post_c, _ = ae._bicubic_hermite_sample_surface(x_c, y_c, np.clip(z_c + dz_hc, 0.0, 63.0), ok_c, rqc, cqc)
+    assert float(z_post_c.min()) >= -1e-6, f"Post-Phase-2 cascade surface still OOB: min_z={float(z_post_c.min())}"
+
+    # 2. Direct 3D chord valley-crossing guard: jumping across air valley (z=23) onto second sheet (z=26) is blocked
+    H_o, W_o = 8, 8
+    rr, cc = np.indices((H_o, W_o), dtype=np.float32)
+    x_o = 8.0 + cc * 6.0
+    y_o = 8.0 + rr * 6.0
+    nx_o, ny_o, nz_o = np.zeros_like(x_o), np.zeros_like(x_o), np.ones_like(x_o)
+    ok_o = np.ones((H_o, W_o), dtype=bool)
+    in_scan_v = np.ones((H_o, W_o), dtype=bool)
+    H_n, W_n = (H_o - 1) * 4 + 1, (W_o - 1) * 4 + 1
+    b_flat = np.full((17, H_n, W_n), 0.85, dtype=np.float32)
+    val_n = np.ones((H_n, W_n), dtype=bool)
+    Z3, Y3, X3 = 48, 64, 64
+    zz3 = np.arange(Z3, dtype=np.float32)[:, None, None]
+    b_two = np.broadcast_to(
+        np.maximum(np.exp(-0.5 * ((zz3 - 20.0) / 1.0) ** 2), np.exp(-0.5 * ((zz3 - 26.0) / 1.0) ** 2)),
+        (Z3, Y3, X3),
+    ).astype(np.float32).copy()
+    z_two = np.full((H_o, W_o), 20.0, dtype=np.float32)
+    dz_jump = np.full((H_o, W_o), 6.0, dtype=np.float32)
+    with ae._TileProbCache(ram_limit=8, side=64) as tc_two:
+        pad64 = np.zeros((64, 64, 64), dtype=np.float32)
+        pad64[:Z3, :Y3, :X3] = b_two
+        tc_two.add(0, 0, 0, pad64)
+        dz_vc, _, st_vc = ae._damp_stored_offsets(
+            dz_jump,
+            x_orig=x_o, y_orig=y_o, z_orig=z_two,
+            nx_orig=nx_o, ny_orig=ny_o, nz_orig=nz_o,
+            ok_orig=ok_o, in_scan_v=in_scan_v,
+            nx_nat=np.zeros((H_n, W_n), dtype=np.float32),
+            ny_nat=np.zeros((H_n, W_n), dtype=np.float32),
+            nz_nat=np.ones((H_n, W_n), dtype=np.float32),
+            b_stack=b_flat,
+            lobe_lo=np.full((H_n, W_n), -8.0, dtype=np.float32),
+            lobe_hi=np.full((H_n, W_n), 8.0, dtype=np.float32),
+            valid=val_n, max_off=8, valley_thr=0.20, level_scale=1.0,
+            vol_max_l0=(float(Z3 - 1), float(Y3 - 1), float(X3 - 1)),
+            tile_cache=tc_two, vol_shape=(Z3, Y3, X3), ray_m=4,
+        )
+    assert st_vc["direct_3d_checked"] is True and st_vc["residual_vcross_violations"] == 0
+    assert float(dz_vc.max()) < 3.0, f"Chord valley guard failed to block wrap jump: max dz={float(dz_vc.max()):.2f}"
+
+    # 3. Anti-overdamping + multi-strip 8x/cell bit-for-bit parity + interior hole handling inside damping
+    H_p, W_p = 12, 12
+    rp, cp = np.indices((H_p, W_p), dtype=np.float32)
+    xp_o = 8.0 + cp * 10.0
+    yp_o = 8.0 + rp * 10.0
+    zp_o = np.full((H_p, W_p), 32.0, dtype=np.float32)
+    vol_s = (64, 128, 128)
+    zzv, yyv, xxv = np.indices(vol_s, dtype=np.float32)
+    r2_p = ((xxv - 63.0) / 22.0) ** 2 + ((yyv - 63.0) / 22.0) ** 2
+    z_sheet = 32.0 + 4.0 * np.exp(-0.5 * r2_p)
+    b_pocket = np.exp(-0.5 * ((zzv - z_sheet) / 1.35) ** 2).astype(np.float32)
+    b_pocket = np.maximum(b_pocket, 0.90 * np.exp(-0.5 * ((zzv - (z_sheet - 9.0)) / 1.1) ** 2)).astype(np.float32)
+    pad128 = np.zeros((128, 128, 128), dtype=np.float32)
+    pad128[:64, :128, :128] = b_pocket
+    with ae._TileProbCache(ram_limit=8, side=128) as tc_pk:
+        tc_pk.add(0, 0, 0, pad128)
+        for side_eval, expect_subcell in ((111, False), (24, True)):
+            rn_p, cn_p = np.meshgrid(
+                np.linspace(0.0, float(H_p - 1), side_eval, dtype=np.float32),
+                np.linspace(0.0, float(W_p - 1), side_eval, dtype=np.float32),
+                indexing="ij",
+            )
+            xn_p, yn_p, zn_p, okn_p = ae._bicubic_hermite_sample_surface(xp_o, yp_o, zp_o, np.ones((H_p, W_p), dtype=bool), rn_p, cn_p)
+            bs_pk = np.zeros((17, side_eval, side_eval), dtype=np.float32)
+            for ki, off in enumerate(range(-8, 9)):
+                bk, _ = ae._sample_b_from_tile_cache(xn_p, yn_p, zn_p + float(off), okn_p, 1.0, vol_s, tc_pk, side=128, ray_m=4)
+                bs_pk[ki] = bk
+            dz_a, _, _, lob_lo, lob_hi = compute_non_valley_corridor(bs_pk, max_off=8, valley_thr=0.20, vx_per_px=110.0 / (side_eval - 1), return_lobe=True)
+            dz_st0 = ae._sample_native_to_stored(dz_a, H_p, W_p, 1)
+            kw_pk = dict(
+                x_orig=xp_o, y_orig=yp_o, z_orig=zp_o,
+                nx_orig=np.zeros_like(xp_o), ny_orig=np.zeros_like(xp_o), nz_orig=np.ones_like(xp_o),
+                ok_orig=np.ones((H_p, W_p), dtype=bool), in_scan_v=np.ones((H_p, W_p), dtype=bool),
+                nx_nat=np.zeros((side_eval, side_eval), dtype=np.float32),
+                ny_nat=np.zeros((side_eval, side_eval), dtype=np.float32),
+                nz_nat=np.ones((side_eval, side_eval), dtype=np.float32),
+                b_stack=bs_pk, lobe_lo=lob_lo, lobe_hi=lob_hi,
+                valid=okn_p, max_off=8, valley_thr=0.20, level_scale=1.0,
+                vol_max_l0=(63.0, 127.0, 127.0),
+                tile_cache=tc_pk, vol_shape=vol_s, ray_m=4,
+            )
+            dz_st, dz_eff_1, st_pk = ae._damp_stored_offsets(dz_st0, **kw_pk)
+            assert st_pk["subcell_checked"] is expect_subcell
+            assert st_pk["subcell_steps_per_cell"] == (8 if expect_subcell else 0)
+            assert st_pk["hard_bounds_clean"] is True and st_pk["residual_vcross_violations"] == 0
+            assert st_pk["checked_sample_on20_drop_pct"] <= 0.5
+            assert float(dz_st[5:7, 5:7].mean()) > 2.5, f"Over-damped pocket at side={side_eval}: center={float(dz_st[5:7, 5:7].mean()):.2f}"
+            if expect_subcell:
+                # Multi-strip 2D chunking (strip_max_samples=256 -> dozens of strips) must be bit-identical to 1 strip!
+                dz_st_m, dz_eff_m, st_pk_m = ae._damp_stored_offsets(dz_st0, strip_max_samples=256, **kw_pk)
+                assert np.array_equal(dz_st, dz_st_m) and np.array_equal(dz_eff_1, dz_eff_m) and st_pk == st_pk_m
+
+            # Interior hole inside damping loop: no NaN/Inf, hole vertex stays 0.0, pocket still lifts cleanly
+            ok_hole = np.ones((H_p, W_p), dtype=bool)
+            ok_hole[2, 2] = False
+            dz_st_h0 = np.where(ok_hole, dz_st0, 0.0).astype(np.float32)
+            kw_hole = dict(kw_pk, x_orig=np.where(ok_hole, xp_o, -1.0).astype(np.float32), ok_orig=ok_hole, strip_max_samples=256)
+            dz_st_h, _, st_hole = ae._damp_stored_offsets(dz_st_h0, **kw_hole)
+            assert np.isfinite(dz_st_h).all() and float(dz_st_h[2, 2]) == 0.0
+            assert st_hole["hard_bounds_clean"] is True and float(dz_st_h[5:7, 5:7].mean()) > 2.5
+
+    # 4. End-to-end CLI tests: default, --uv-step 2, and --zarr-level 1 (2-level pyramid) + schema check
+    zroot = tmp_path / "pk64.zarr"
+    vol64 = np.clip(20.0 + 180.0 * np.exp(-0.5 * ((np.arange(64, dtype=np.float32)[:, None, None] - 34.0) / 1.5) ** 2), 0, 255).astype(np.uint8)
+    vol64 = np.broadcast_to(vol64, (64, 64, 64)).copy()
+    vol32 = vol64[::2, ::2, ::2].copy()
+    for lvl, arr in (("0", vol64), ("1", vol32)):
+        zdir = zroot / lvl
+        zdir.mkdir(parents=True)
+        sh = list(arr.shape)
+        (zdir / ".zarray").write_text(
+            json.dumps({"chunks": sh, "compressor": None, "dtype": "|u1", "fill_value": 0, "filters": None, "order": "C", "shape": sh, "zarr_format": 2}),
+            encoding="utf-8",
+        )
+        (zdir / "0.0.0").write_bytes(arr.tobytes())
+    atlas_dir = tmp_path / "stub_atlas_damp"
+    atlas_dir.mkdir()
+    (atlas_dir / "model.py").write_text(
+        "import torch\nfrom torch import nn\nclass AtlasMiniH(nn.Module):\n"
+        "    @classmethod\n    def from_pretrained(cls): return cls()\n"
+        "    def forward(self, ct): return ((ct.float()-90.0)/20.0).unsqueeze(1), torch.zeros((ct.shape[0],3,*ct.shape[1:]))\n",
+        encoding="utf-8",
+    )
+    m_in = tmp_path / "mesh_in"
+    m_in.mkdir()
+    tifffile.imwrite(m_in / "x.tif", 8.0 + cc * 6.0)
+    tifffile.imwrite(m_in / "y.tif", 8.0 + rr * 6.0)
+    tifffile.imwrite(m_in / "z.tif", np.full((H_o, W_o), 31.0, dtype=np.float32))
+    (m_in / "meta.json").write_text('{"scale": [0.1666667, 0.1666667]}', encoding="utf-8")
+    expected_keys = {
+        "quality_iters", "hard_oob_iters", "hard_bounds_clean", "within_checked_limits",
+        "subcell_checked", "subcell_steps_per_cell", "direct_3d_checked",
+        "primary_checked_samples", "subcell_checked_samples", "checked_samples",
+        "residual_lobe_violations", "residual_band_violations", "residual_vcross_violations",
+        "residual_oob_violations", "residual_uncovered_violations",
+        "checked_sample_on20_drop_pct", "checked_sample_vcross_pct",
+    }
+    for tag, extra_args, expect_sub in (
+        ("default", [], True),
+        ("uv2", ["--uv-step", "2"], True),
+        ("lvl1", ["--zarr-level", "1"], True),
+    ):
+        out_d = tmp_path / f"out_{tag}"
+        monkeypatch.setattr(
+            "sys.argv",
+            ["vesuvius-fix-airgaps", str(m_in), "--zarr", str(zroot), "--atlas-dir", str(atlas_dir), "--out-dir", str(out_d), "--device", "cpu", "--fix", *extra_args],
+        )
+        ae.main()
+        rep = json.loads((out_d / "same_sheet_report.json").read_text(encoding="utf-8"))
+        damp = rep["damping"]
+        assert expected_keys.issubset(damp.keys())
+        assert damp["direct_3d_checked"] is True and damp["hard_bounds_clean"] is True
+        assert damp["residual_oob_violations"] == 0 and damp["subcell_checked"] is expect_sub
+        if expect_sub:
+            assert damp["subcell_steps_per_cell"] == 8 and damp["subcell_checked_samples"] > 0
+        z_rep = tifffile.imread(out_d / "repaired_tifxyz" / "z.tif")
+        assert float(np.median(z_rep)) > 32.5, f"CLI {tag} failed to lift sheet from 31->34: med z={float(np.median(z_rep)):.2f}"

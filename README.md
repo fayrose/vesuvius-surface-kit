@@ -11,7 +11,7 @@ Two geometric problems still hide large amounts of text in virtually unwrapped H
 1. **Glued papyrus layers:** tightly crushed wraps touch in the CT scan, causing tracers to fuse neighboring sheets into tangled blobs or hairpin loops.
 2. **Air-gap surface drift:** unwrapped `.tifxyz` surfaces wander off the papyrus into empty air gaps, blurring fibers and erasing letters.
 
-`vesuvius-surface-kit` v1.1 ships **`Clean-Aff18-Open v1.1`** (`26.8M` params, `107 MB` pure `safetensors`, zero external repo clones) alongside a zero-dependency C++17 Full-3D Mutex Watershed solver (`layer_separator_3d`), isometric `.tifxyz` unroller (`sheet_unroller`), automatic air-gap surface snapper (`fix_airgaps`), and pure-CPU ink change mapper (`ink_diff`).
+`vesuvius-surface-kit` ships **`Clean-Aff18-Open v1.1`** (`26.8M` params, `107 MB` pure `safetensors`, zero external repo clones) alongside a zero-dependency C++17 Full-3D Mutex Watershed solver (`layer_separator_3d`), isometric `.tifxyz` unroller (`sheet_unroller`), automatic air-gap surface snapper (`fix_airgaps`), and pure-CPU ink change mapper (`ink_diff`).
 
 ![Clean-Aff18-Open v1.1 3D Sheet Geometry and Layer Separation](docs/images/hero_clean_aff18_open_v1_1.png)
 
@@ -127,6 +127,8 @@ Blind 3D scroll unrolling from raw CT with zero manual seeds (vs `AtlasMiniH` 2D
 `vesuvius-fix-airgaps` runs a `<0.5 s` pure-CPU geometry & metadata scale check (matching `ScrollPrize/villa` PR #2686's `±10%` guard), then non-destructively snaps drifted pockets back onto the **same** papyrus sheet using a single-lobe non-valley corridor, an opposite-wrap cliff guard, and multiscale (`4× → 2× → 1×`) slope-limited smoothing (`--max-slope 0.10`) so 17-slice ink detectors stay sharp.
 
 ![Automatic Air-Gap Repair Across Unwrapped Public Scrolls](docs/images/hero_2_fix_airgaps.png)
+
+> **v1.2.1:** offset damping on dense meshes is several times faster than v1.2 with bit-identical output, and meshes wider than 4096 stored columns no longer crash. See [`CHANGELOG.md`](CHANGELOG.md).
 
 ![Two Complementary Surface Fixes: 3D Sheet Separation and Air-Gap Surface Snap](docs/images/hero_3_end_to_end_stacking.png)
 

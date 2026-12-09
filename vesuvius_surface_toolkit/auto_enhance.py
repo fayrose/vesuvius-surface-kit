@@ -43,7 +43,7 @@ import urllib.error
 import urllib.request
 import uuid
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait as _wait_futures
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -93,6 +93,10 @@ def _to_uint8_ct(sub: np.ndarray) -> np.ndarray:
             return np.rint(sf).clip(0.0, 255.0).astype(np.uint8)
         return sf
     return sub.astype(np.float32)
+
+
+# cv2.remap rejects any source or destination side >= SHRT_MAX (32767).
+_CV_REMAP_MAX_SIDE = 32766
 
 
 def valid_tifxyz_mask(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
@@ -747,6 +751,7 @@ def upsample_tifxyz_to_native(
     *,
     target_vx_per_px: float = 1.0,
     max_native_side: int = 4096,
+    uv_step: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
     """Upsample a coarse (16-20 vx/px) tifxyz UV grid cleanly to native voxel spacing without hole bleed."""
     Hg, Wg = x_g.shape
@@ -767,10 +772,27 @@ def upsample_tifxyz_to_native(
     raw_h = max(Hg, int(round((Hg - 1) * step_v / max(target_vx_per_px, 0.5))) + 1)
     raw_w = max(Wg, int(round((Wg - 1) * step_u / max(target_vx_per_px, 0.5))) + 1)
     cap_scale = 1.0
-    if max_native_side > 0 and max(raw_h, raw_w) > max_native_side:
-        cap_scale = float(max_native_side) / float(max(raw_h, raw_w))
+    side_cap = min(int(max_native_side), _CV_REMAP_MAX_SIDE) if max_native_side > 0 else _CV_REMAP_MAX_SIDE
+    if max(raw_h, raw_w) > side_cap:
+        cap_scale = float(side_cap) / float(max(raw_h, raw_w))
     H_nat = max(Hg, int(round(raw_h * cap_scale)))
     W_nat = max(Wg, int(round(raw_w * cap_scale)))
+    if max(H_nat, W_nat) > _CV_REMAP_MAX_SIDE:
+        raise ValueError(
+            f"Stored grid {Hg}x{Wg} exceeds the {_CV_REMAP_MAX_SIDE}-px evaluation limit per side; "
+            f"subsample or split the stored mesh."
+        )
+    _warn_if_native_grid_floored(
+        (Hg, Wg),
+        (H_nat, W_nat),
+        uv_step_floored=int(uv_step) > 1
+        and (
+            int(round((Hg - 1) * step_v / max(target_vx_per_px, 0.5))) + 1 < Hg
+            or int(round((Wg - 1) * step_u / max(target_vx_per_px, 0.5))) + 1 < Wg
+        ),
+        uv_step=int(uv_step),
+        max_native_side=int(max_native_side),
+    )
     eff_u = float((Wg - 1) * med_u / max(W_nat - 1, 1)) if Wg > 1 else med_u
     eff_v = float((Hg - 1) * med_v / max(H_nat - 1, 1)) if Hg > 1 else med_v
     eff_vx_per_px = float(0.5 * (eff_u + eff_v))
@@ -1558,6 +1580,62 @@ def _hermite_eval_from_derivs(
     return outs[0], outs[1], outs[2], ok_out
 
 
+def _hermite_eval_grid(
+    derivs: tuple[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], ...],
+    ok_orig: np.ndarray,
+    rows_1d: np.ndarray,
+    cols_1d: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Bit-identical to `_hermite_eval_from_derivs` on `meshgrid(rows_1d, cols_1d, indexing="ij")`.
+
+    On a product grid the u-direction Hermite blends depend only on (stored row, sample column), so they are
+    formed once per stored row instead of once per sample; every float32 operation keeps the per-sample order
+    of `_hermite_eval_from_derivs`, which is what makes the result exact rather than approximately equal.
+    """
+    H_orig, W_orig = ok_orig.shape
+    n_r, n_c = int(rows_1d.size), int(cols_1d.size)
+    if H_orig < 2 or W_orig < 2 or n_r == 0 or n_c == 0:
+        z0 = np.zeros((n_r, n_c), dtype=np.float32)
+        return z0, z0.copy(), z0.copy(), np.zeros((n_r, n_c), dtype=bool)
+    in_r = np.isfinite(rows_1d) & (rows_1d >= 0.0) & (rows_1d <= float(H_orig - 1))
+    in_c = np.isfinite(cols_1d) & (cols_1d >= 0.0) & (cols_1d <= float(W_orig - 1))
+    rows_safe = np.where(in_r, rows_1d, 0.0)
+    cols_safe = np.where(in_c, cols_1d, 0.0)
+    r0 = np.clip(np.floor(rows_safe).astype(np.int32), 0, H_orig - 2)
+    c0 = np.clip(np.floor(cols_safe).astype(np.int32), 0, W_orig - 2)
+    w = np.clip(rows_safe - r0.astype(np.float32), 0.0, 1.0).astype(np.float32)[:, None]
+    u = np.clip(cols_safe - c0.astype(np.float32), 0.0, 1.0).astype(np.float32)
+    c1 = c0 + 1
+    ra, rb = int(r0.min()), int(r0.max()) + 2
+    l0 = r0 - ra
+    l1 = l0 + 1
+    ok_cols = ok_orig[ra:rb, c0] & ok_orig[ra:rb, c1]
+    ok_out = (in_r[:, None] & in_c[None, :]) & ok_cols[l0] & ok_cols[l1]
+
+    u2, u3 = u * u, u * u * u
+    w2, w3 = w * w, w * w * w
+    bx_p0 = 2.0 * u3 - 3.0 * u2 + 1.0
+    bx_m0 = u3 - 2.0 * u2 + u
+    bx_p1 = -2.0 * u3 + 3.0 * u2
+    bx_m1 = u3 - u2
+    by_p0 = 2.0 * w3 - 3.0 * w2 + 1.0
+    by_m0 = w3 - 2.0 * w2 + w
+    by_p1 = -2.0 * w3 + 3.0 * w2
+    by_m1 = w3 - w2
+
+    outs = []
+    for a, du, dv, duv in derivs:
+        a_r, du_r, dv_r, duv_r = a[ra:rb], du[ra:rb], dv[ra:rb], duv[ra:rb]
+        q_rows = a_r[:, c0] * bx_p0 + du_r[:, c0] * bx_m0 + a_r[:, c1] * bx_p1 + du_r[:, c1] * bx_m1
+        t_rows = dv_r[:, c0] * bx_p0 + duv_r[:, c0] * bx_m0 + dv_r[:, c1] * bx_p1 + duv_r[:, c1] * bx_m1
+        pos = q_rows[l0] * by_p0
+        pos += t_rows[l0] * by_m0
+        pos += q_rows[l1] * by_p1
+        pos += t_rows[l1] * by_m1
+        outs.append(np.where(ok_out, pos, -1.0).astype(np.float32))
+    return outs[0], outs[1], outs[2], ok_out
+
+
 def _bicubic_hermite_sample_surface(
     x_orig: np.ndarray,
     y_orig: np.ndarray,
@@ -1590,15 +1668,25 @@ def _trilinear_u8(cube_u8: np.ndarray, sz: np.ndarray, sy: np.ndarray, sx: np.nd
     wy = (sy_c - y0).astype(np.float32)
     wx = (sx_c - x0).astype(np.float32)
     iz, iy, ix = 1.0 - wz, 1.0 - wy, 1.0 - wx
+    w_00, w_01, w_10, w_11 = iz * iy, iz * wy, wz * iy, wz * wy
+    n_y, n_x = cube_u8.shape[1], cube_u8.shape[2]
+    if n_y != cube_u8.shape[0] or n_x != cube_u8.shape[0]:
+        raise ValueError(f"3D probability tile must be cubic, got shape {cube_u8.shape}")
+    flat = cube_u8.reshape(-1)
+    z0_row, z1_row = z0.astype(np.int64) * n_y, z1.astype(np.int64) * n_y
+    row_00 = (z0_row + y0) * n_x
+    row_01 = (z0_row + y1) * n_x
+    row_10 = (z1_row + y0) * n_x
+    row_11 = (z1_row + y1) * n_x
     v = (
-        cube_u8[z0, y0, x0] * (iz * iy * ix)
-        + cube_u8[z0, y0, x1] * (iz * iy * wx)
-        + cube_u8[z0, y1, x0] * (iz * wy * ix)
-        + cube_u8[z0, y1, x1] * (iz * wy * wx)
-        + cube_u8[z1, y0, x0] * (wz * iy * ix)
-        + cube_u8[z1, y0, x1] * (wz * iy * wx)
-        + cube_u8[z1, y1, x0] * (wz * wy * ix)
-        + cube_u8[z1, y1, x1] * (wz * wy * wx)
+        flat[row_00 + x0] * (w_00 * ix)
+        + flat[row_00 + x1] * (w_00 * wx)
+        + flat[row_01 + x0] * (w_01 * ix)
+        + flat[row_01 + x1] * (w_01 * wx)
+        + flat[row_10 + x0] * (w_10 * ix)
+        + flat[row_10 + x1] * (w_10 * wx)
+        + flat[row_11 + x0] * (w_11 * ix)
+        + flat[row_11 + x1] * (w_11 * wx)
     )
     return (v * (1.0 / 255.0)).astype(np.float32)
 
@@ -1611,7 +1699,7 @@ class _TileProbCache:
         *,
         ram_limit: int = 256,
         side: int = 128,
-        max_open_mmaps: int = 32,
+        max_open_mmaps: int = 256,
         spill_parent: Path | None = None,
         warn_free_bytes: int = 5 * 1024**3,
         min_free_bytes: int = 1 * 1024**3,
@@ -1734,6 +1822,56 @@ class _TileProbCache:
         return z0, y0, x0, mm
 
 
+_TILE_SAMPLE_WORKERS = max(1, min(8, os.cpu_count() or 1))
+_TILE_SAMPLE_PARALLEL_MIN = 32_768
+_STRIP_WORKERS = max(1, min(4, os.cpu_count() or 1))
+_STRIP_PARALLEL_MIN_SAMPLES = 131_072
+_damping_pools: dict[str, ThreadPoolExecutor] = {}
+_damping_pools_lock = threading.Lock()
+
+
+def _damping_pool(name: str, workers: int) -> ThreadPoolExecutor | None:
+    """Lazily created shared thread pool; strip tasks never submit to the tile pool, so pools cannot deadlock."""
+    if workers <= 1:
+        return None
+    with _damping_pools_lock:
+        pool = _damping_pools.get(name)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
+            _damping_pools[name] = pool
+        return pool
+
+
+def _run_all(pool: ThreadPoolExecutor, fn, *iterables) -> list:
+    """`pool.map` that returns or raises only once no task is running any more.
+
+    A plain `pool.map` re-raises the first failure while sibling tasks are still running; the caller then
+    unwinds and closes the tile cache's memmaps under them, which crashes the process. On a failure or
+    Ctrl-C, tasks that have not started are cancelled and the ones in flight are waited for.
+    """
+    futures: list = []
+    interrupted = False
+    try:
+        for args in zip(*iterables):
+            futures.append(pool.submit(fn, *args))
+        _wait_futures(futures, return_when=FIRST_EXCEPTION)
+    finally:
+        for future in futures:
+            future.cancel()
+        while True:
+            try:
+                _wait_futures(futures)
+                break
+            except KeyboardInterrupt:
+                interrupted = True
+    if interrupted:
+        raise KeyboardInterrupt
+    for future in futures:
+        if not future.cancelled() and future.exception() is not None:
+            raise future.exception()
+    return [future.result() for future in futures]
+
+
 def _sample_b_from_tile_cache(
     x_l0: np.ndarray,
     y_l0: np.ndarray,
@@ -1745,26 +1883,36 @@ def _sample_b_from_tile_cache(
     *,
     side: int = 128,
     ray_m: int = 8,
+    parallel: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Sample 3D Atlas `b_prob` tiles directly via O(touched bins) spatial lookup (core-first, zero ray fallback)."""
     H, W = mask_eval.shape
     Z_vol, Y_vol, X_vol = vol_shape
     inv_sc = 1.0 / max(float(level_scale), 1e-6)
-    x_q = x_l0.astype(np.float64) * inv_sc
-    y_q = y_l0.astype(np.float64) * inv_sc
-    z_q = z_l0.astype(np.float64) * inv_sc
-    in_vol = (
-        mask_eval
-        & np.isfinite(x_q) & np.isfinite(y_q) & np.isfinite(z_q)
-        & (x_q >= 0.0) & (x_q <= float(X_vol - 1))
-        & (y_q >= 0.0) & (y_q <= float(Y_vol - 1))
-        & (z_q >= 0.0) & (z_q <= float(Z_vol - 1))
-    )
-    if not in_vol.any() or not tile_cache:
+    if not tile_cache:
         return np.zeros((H, W), dtype=np.float32), np.zeros((H, W), dtype=bool)
-    qv, qu = np.where(in_vol)
-    zq, yq, xq = z_q[qv, qu], y_q[qv, qu], x_q[qv, qu]
-    n_q = qv.size
+    if mask_eval.all():
+        q_flat = None
+        xq = np.reshape(x_l0, -1).astype(np.float64) * inv_sc
+        yq = np.reshape(y_l0, -1).astype(np.float64) * inv_sc
+        zq = np.reshape(z_l0, -1).astype(np.float64) * inv_sc
+    else:
+        q_flat = np.flatnonzero(mask_eval)
+        xq = np.reshape(x_l0, -1)[q_flat].astype(np.float64) * inv_sc
+        yq = np.reshape(y_l0, -1)[q_flat].astype(np.float64) * inv_sc
+        zq = np.reshape(z_l0, -1)[q_flat].astype(np.float64) * inv_sc
+    in_vol = (
+        np.isfinite(xq) & np.isfinite(yq) & np.isfinite(zq)
+        & (xq >= 0.0) & (xq <= float(X_vol - 1))
+        & (yq >= 0.0) & (yq <= float(Y_vol - 1))
+        & (zq >= 0.0) & (zq <= float(Z_vol - 1))
+    )
+    if not in_vol.any():
+        return np.zeros((H, W), dtype=np.float32), np.zeros((H, W), dtype=bool)
+    if not in_vol.all():
+        q_flat = np.flatnonzero(in_vol) if q_flat is None else q_flat[in_vol]
+        zq, yq, xq = zq[in_vol], yq[in_vol], xq[in_vol]
+    n_q = zq.size
     b_core = np.zeros(n_q, dtype=np.float32)
     w_core = np.zeros(n_q, dtype=np.float32)
     b_marg = np.zeros(n_q, dtype=np.float32)
@@ -1778,33 +1926,51 @@ def _sample_b_from_tile_cache(
     by = (yq // bin_sz).astype(np.int64)
     bx = (xq // bin_sz).astype(np.int64)
     keys = (bz << 40) | (by << 20) | bx
-    order = np.argsort(keys, kind="mergesort")
+    # A dense (bz, by, bx) rank orders points exactly like `keys`; when it fits uint16 the stable sort is a radix
+    # sort and returns the same permutation as the stable int64 sort.
+    by_lo, bx_lo = int(by.min()), int(bx.min())
+    n_by, n_bx = int(by.max()) - by_lo + 1, int(bx.max()) - bx_lo + 1
+    rank = ((bz - int(bz.min())) * n_by + (by - by_lo)) * n_bx + (bx - bx_lo)
+    if int(rank.max()) < 65536:
+        order = np.argsort(rank.astype(np.uint16), kind="stable")
+    else:
+        order = np.argsort(keys, kind="mergesort")
     sorted_keys = keys[order]
-    ukeys, starts, counts = np.unique(sorted_keys, return_index=True, return_counts=True)
+    starts = np.concatenate(([0], np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1))
+    counts = np.diff(np.concatenate((starts, [n_q])))
+    ukeys = sorted_keys[starts]
 
-    tile_slices: dict[int, list[np.ndarray]] = {}
+    # Query points are held in bin-sorted order so a tile's candidates are contiguous runs (no per-tile gathers).
+    zs_q, ys_q, xs_q = zq[order], yq[order], xq[order]
+    del bz, by, bx, keys, rank, sorted_keys, zq, yq, xq
+    tile_runs: dict[int, list[tuple[int, int]]] = {}
     bins = tile_cache._bins
     for uk, st, ct in zip(ukeys.tolist(), starts.tolist(), counts.tolist()):
         tids = bins.get(uk)
         if not tids:
             continue
-        sl = order[st : st + ct]
         for tid in tids:
-            tile_slices.setdefault(tid, []).append(sl)
+            tile_runs.setdefault(tid, []).append((st, st + ct))
 
-    for tid, slices in tile_slices.items():
-        cand_idx = slices[0] if len(slices) == 1 else np.concatenate(slices)
-        z0, y0, x0, cube_u8 = tile_cache.get_tile(tid)
-        zc, yc, xc = zq[cand_idx], yq[cand_idx], xq[cand_idx]
-        m_full = (
+    def _tile_part(runs: list[tuple[int, int]], tile: tuple[int, int, int, np.ndarray]):
+        z0, y0, x0, cube_u8 = tile
+        if len(runs) == 1:
+            lo, hi = runs[0]
+            pos = None
+            zc, yc, xc = zs_q[lo:hi], ys_q[lo:hi], xs_q[lo:hi]
+        else:
+            lo = 0
+            pos = np.concatenate([np.arange(r_lo, r_hi) for r_lo, r_hi in runs])
+            zc, yc, xc = zs_q[pos], ys_q[pos], xs_q[pos]
+        sel = np.flatnonzero(
             (zc >= float(z0)) & (zc <= float(z0) + s_lim)
             & (yc >= float(y0)) & (yc <= float(y0) + s_lim)
             & (xc >= float(x0)) & (xc <= float(x0) + s_lim)
         )
-        if not m_full.any():
-            continue
-        idx = cand_idx[m_full]
-        zi, yi, xi = zc[m_full], yc[m_full], xc[m_full]
+        if sel.size == 0:
+            return None
+        idx = (sel + lo) if pos is None else pos[sel]
+        zi, yi, xi = zc[sel], yc[sel], xc[sel]
         sz = (zi - float(z0)).astype(np.float32)
         sy = (yi - float(y0)).astype(np.float32)
         sx = (xi - float(x0)).astype(np.float32)
@@ -1821,21 +1987,50 @@ def _sample_b_from_tile_cache(
             & (yi >= float(y0 + (0 if y0 == 0 else ray_m))) & y_hi_ok
             & (xi >= float(x0 + (0 if x0 == 0 else ray_m))) & x_hi_ok
         )
-        if in_core.any():
-            ic = idx[in_core]
-            b_core[ic] += bv[in_core] * wt[in_core]
-            w_core[ic] += wt[in_core]
-        if (~in_core).any():
-            im = idx[~in_core]
-            b_marg[im] += bv[~in_core] * wt[~in_core]
-            w_marg[im] += wt[~in_core]
+        return idx, bv * wt, wt, in_core
+
+    # Tiles are interpolated in parallel batches but always accumulated in `tile_runs` order, so every sample's
+    # float32 sum keeps one fixed order. Batches stay within the open-memmap bound of spilled tiles.
+    items = list(tile_runs.items())
+    pool = (
+        _damping_pool("tile_sample", _TILE_SAMPLE_WORKERS)
+        if (parallel and n_q >= _TILE_SAMPLE_PARALLEL_MIN and len(items) > 1)
+        else None
+    )
+    batch = min(_TILE_SAMPLE_WORKERS, tile_cache._max_open_mmaps) if pool is not None else 1
+    for b_lo in range(0, len(items), batch):
+        chunk = items[b_lo : b_lo + batch]
+        tiles = [tile_cache.get_tile(tid) for tid, _ in chunk]
+        runs_l = [runs for _, runs in chunk]
+        parts = _run_all(pool, _tile_part, runs_l, tiles) if (pool is not None and len(chunk) > 1) else [
+            _tile_part(runs, tile) for runs, tile in zip(runs_l, tiles)
+        ]
+        del tiles
+        for part in parts:
+            if part is None:
+                continue
+            idx, bw, wt, in_core = part
+            if in_core.all():
+                b_core[idx] += bw
+                w_core[idx] += wt
+                continue
+            if in_core.any():
+                ic = idx[in_core]
+                b_core[ic] += bw[in_core]
+                w_core[ic] += wt[in_core]
+            out_core = ~in_core
+            im = idx[out_core]
+            b_marg[im] += bw[out_core]
+            w_marg[im] += wt[out_core]
     has_core = w_core > 0.0
     has_marg = (~has_core) & (w_marg > 0.0)
-    out = np.zeros((H, W), dtype=np.float32)
-    cov = np.zeros((H, W), dtype=bool)
-    out[qv, qu] = np.where(has_core, b_core / np.maximum(w_core, 1e-6), np.where(has_marg, b_marg / np.maximum(w_marg, 1e-6), 0.0))
-    cov[qv, qu] = has_core | has_marg
-    return out, cov
+    b_sorted = np.where(has_core, b_core / np.maximum(w_core, 1e-6), np.where(has_marg, b_marg / np.maximum(w_marg, 1e-6), 0.0))
+    dst = order if q_flat is None else q_flat[order]
+    out = np.zeros(H * W, dtype=np.float32)
+    cov = np.zeros(H * W, dtype=bool)
+    out[dst] = b_sorted
+    cov[dst] = has_core | has_marg
+    return out.reshape(H, W), cov.reshape(H, W)
 
 
 def _check_chord_valley_3d(
@@ -1854,28 +2049,37 @@ def _check_chord_valley_3d(
     vol_shape: tuple[int, int, int],
     tile_cache: _TileProbCache,
     ray_m: int = 8,
+    parallel: bool = True,
 ) -> np.ndarray:
     """Check interior 0.5-voxel steps along chord `p_orig -> p_rep` for air-valley crossings (`b < valley_thr`)."""
     cand = cand_mask & (abs_dz >= 1.25)
     vcross = np.zeros(cand.shape, dtype=bool)
     if not cand.any():
         return vcross
-    max_half = min(2 * int(max_off) - 1, int(math.floor(float(abs_dz[cand].max()) * 2.0 - 0.5)))
-    safe_dz = np.maximum(abs_dz, 1e-6)
-    dx, dy, dz = xr - xo, yr - yo, zr - zo
+    cand_flat = np.flatnonzero(cand)
+    abs_c = np.reshape(abs_dz, -1)[cand_flat]
+    max_half = min(2 * int(max_off) - 1, int(math.floor(float(abs_c.max()) * 2.0 - 0.5)))
+    safe_c = np.maximum(abs_c, 1e-6)
+    xo_c, yo_c, zo_c = (np.reshape(a, -1)[cand_flat] for a in (xo, yo, zo))
+    dx_c = np.reshape(xr, -1)[cand_flat] - xo_c
+    dy_c = np.reshape(yr, -1)[cand_flat] - yo_c
+    dz_c = np.reshape(zr, -1)[cand_flat] - zo_c
+    vcross_c = np.zeros(cand_flat.size, dtype=bool)
     for h in range(1, max_half + 1):
         dist = 0.5 * float(h)
-        act = cand & (~vcross) & (abs_dz > dist + 0.25)
-        if not act.any():
+        act = np.flatnonzero((~vcross_c) & (abs_c > dist + 0.25))
+        if act.size == 0:
             break
-        frac = np.where(act, dist / safe_dz, 0.0).astype(np.float32)
-        xs = xo + frac * dx
-        ys = yo + frac * dy
-        zs = zo + frac * dz
+        frac = (dist / safe_c[act]).astype(np.float32)
+        xs = (xo_c[act] + frac * dx_c[act])[None, :]
+        ys = (yo_c[act] + frac * dy_c[act])[None, :]
+        zs = (zo_c[act] + frac * dz_c[act])[None, :]
         bs, cs = _sample_b_from_tile_cache(
-            xs, ys, zs, act, level_scale, vol_shape, tile_cache, side=tile_cache.side, ray_m=ray_m
+            xs, ys, zs, np.ones(xs.shape, dtype=bool), level_scale, vol_shape, tile_cache,
+            side=tile_cache.side, ray_m=ray_m, parallel=parallel,
         )
-        vcross |= act & cs & (bs < valley_thr)
+        vcross_c[act] = cs[0] & (bs[0] < valley_thr)
+    vcross.reshape(-1)[cand_flat] = vcross_c
     return vcross
 
 
@@ -1984,6 +2188,7 @@ def _damp_stored_offsets(
     max_hard_iters: int = 16,
     lobe_tol_vx: float = 0.5,
     strip_max_samples: int = 524_288,
+    strip_const_cache_bytes: int = 256 * 1024**2,
 ) -> tuple[np.ndarray, np.ndarray, dict]:
     """Damp stored-vertex offsets against reopened bicubic Hermite coordinates (matching VC3D / vc_reader).
 
@@ -2001,11 +2206,13 @@ def _damp_stored_offsets(
     dz_s = dz_stored_lvl.astype(np.float32, copy=True)
     use_3d = tile_cache is not None and bool(tile_cache) and vol_shape is not None
 
-    rows_q = np.linspace(0.0, float(max(H_orig - 1, 0)), H, dtype=np.float32)[:, None].repeat(W, axis=1)
-    cols_q = np.linspace(0.0, float(max(W_orig - 1, 0)), W, dtype=np.float32)[None, :].repeat(H, axis=0)
+    rows_q1 = np.linspace(0.0, float(max(H_orig - 1, 0)), H, dtype=np.float32)
+    cols_q1 = np.linspace(0.0, float(max(W_orig - 1, 0)), W, dtype=np.float32)
+    rows_q = np.broadcast_to(rows_q1[:, None], (H, W))
+    cols_q = np.broadcast_to(cols_q1[None, :], (H, W))
     orig_derivs = _hermite_derivs(x_orig, y_orig, z_orig, ok_orig) if (H_orig >= 2 and W_orig >= 2) else None
     if orig_derivs is not None:
-        xo_bic, yo_bic, zo_bic, ok_bic = _hermite_eval_from_derivs(orig_derivs, ok_orig, rows_q, cols_q)
+        xo_bic, yo_bic, zo_bic, ok_bic = _hermite_eval_grid(orig_derivs, ok_orig, rows_q1, cols_q1)
     else:
         xo_bic = np.zeros((H, W), dtype=np.float32)
         yo_bic = np.zeros((H, W), dtype=np.float32)
@@ -2015,7 +2222,7 @@ def _damp_stored_offsets(
     safe_lobe_lo = np.minimum(lobe_lo, 0.0).astype(np.float32)
     safe_lobe_hi = np.maximum(lobe_hi, 0.0).astype(np.float32)
     D_bd = b_stack.shape[0]
-    yy_p, xx_p = np.indices((H, W))
+    yy_p, xx_p = (None, None) if use_3d else np.indices((H, W))
     if use_3d:
         b_raw_p, cov_raw_p = _sample_b_from_tile_cache(
             xo_bic, yo_bic, zo_bic, use_p, level_scale, vol_shape, tile_cache, side=tile_cache.side, ray_m=ray_m
@@ -2051,6 +2258,8 @@ def _damp_stored_offsets(
         else:
             step_r = 1
             step_c = max(1, min(n_cells_c, int((s_cap // max(sub_r + 1, 1)) // max(sub_c, 1))))
+        step_r = min(step_r, max(1, (_CV_REMAP_MAX_SIDE - 1) // sub_r))
+        step_c = min(step_c, max(1, (_CV_REMAP_MAX_SIDE - 1) // sub_c))
         strips: list[tuple[int, int, int, int]] = [
             (r_s, min(r_s + step_r, n_cells_r), c_s, min(c_s + step_c, n_cells_c))
             for r_s in range(0, n_cells_r, step_r)
@@ -2067,6 +2276,51 @@ def _damp_stored_offsets(
         cell_has_hard = np.zeros((n_cells_r, n_cells_c), dtype=bool)
         sub_prev_dz: list[np.ndarray | None] = [None]
 
+        # The remapped per-strip inputs (validity, normals, lobe bounds) never change between damping iterations.
+        # They are kept exactly as the first full-strip `cv2.remap` produced them, because `cv2.remap` rounds a
+        # pixel differently depending on its position in the output row, so recomputing them on a dirty subset
+        # would not be bit-identical. Strips past the byte budget recompute the full-strip remap instead.
+        map_kx = float(max(W - 1, 0)) / float(max(W_orig - 1, 1))
+        map_ky = float(max(H - 1, 0)) / float(max(H_orig - 1, 1))
+        valid_f32 = valid.astype(np.float32)
+        nx_nat_f32 = np.ascontiguousarray(nx_nat, dtype=np.float32)
+        ny_nat_f32 = np.ascontiguousarray(ny_nat, dtype=np.float32)
+        nz_nat_f32 = np.ascontiguousarray(nz_nat, dtype=np.float32)
+        strip_consts: dict[int, tuple[np.ndarray, ...]] = {}
+        strip_const_budget = [max(0, int(strip_const_cache_bytes))]
+        strip_state_lock = threading.Lock()
+
+        def _strip_maps(rm_s: np.ndarray, cm_s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            return (
+                np.repeat((cm_s * map_kx)[None, :], rm_s.size, axis=0),
+                np.repeat((rm_s * map_ky)[:, None], cm_s.size, axis=1),
+            )
+
+        def _remap_lin(img: np.ndarray, mx_s: np.ndarray, my_s: np.ndarray) -> np.ndarray:
+            return cv2.remap(img, mx_s, my_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+        def _strip_const_fields(strip_idx: int, rm_s: np.ndarray, cm_s: np.ndarray) -> tuple[np.ndarray, ...]:
+            with strip_state_lock:
+                cached = strip_consts.get(strip_idx)
+            if cached is not None:
+                return cached
+            mx_s, my_s = _strip_maps(rm_s, cm_s)
+            val_s = _remap_lin(valid_f32, mx_s, my_s) > 0.99
+            nx_s = _remap_lin(nx_nat_f32, mx_s, my_s)
+            ny_s = _remap_lin(ny_nat_f32, mx_s, my_s)
+            nz_s = _remap_lin(nz_nat_f32, mx_s, my_s)
+            nl_s = np.maximum(np.sqrt(nx_s * nx_s + ny_s * ny_s + nz_s * nz_s), 1e-6)
+            nx_s, ny_s, nz_s = nx_s / nl_s, ny_s / nl_s, nz_s / nl_s
+            slo_s = np.where(val_s, _remap_lin(safe_lobe_lo, mx_s, my_s), 0.0).astype(np.float32)
+            shi_s = np.where(val_s, _remap_lin(safe_lobe_hi, mx_s, my_s), 0.0).astype(np.float32)
+            fields = (val_s, nx_s, ny_s, nz_s, slo_s, shi_s)
+            n_bytes = sum(int(f.nbytes) for f in fields)
+            with strip_state_lock:
+                if n_bytes <= strip_const_budget[0]:
+                    strip_const_budget[0] -= n_bytes
+                    strip_consts[strip_idx] = fields
+            return fields
+
     # Incremental primary-grid 3D tile cache
     prev_p: list[np.ndarray | None] = [None, None, None]
     b_rep_p_cache = np.zeros((H, W), dtype=np.float32)
@@ -2080,7 +2334,7 @@ def _damp_stored_offsets(
         zr_o = np.where(ok_orig, np.where(in_scan_v, np.clip(z_orig + dz_l0 * nz_orig, 0.0, z_max_l0), z_orig), -1.0).astype(np.float32)
         rep_derivs = _hermite_derivs(xr_o, yr_o, zr_o, ok_orig) if (H_orig >= 2 and W_orig >= 2) else None
         if rep_derivs is not None:
-            xp, yp, zp, _ = _hermite_eval_from_derivs(rep_derivs, ok_orig, rows_q, cols_q)
+            xp, yp, zp, _ = _hermite_eval_grid(rep_derivs, ok_orig, rows_q1, cols_q1)
         else:
             xp = np.zeros((H, W), dtype=np.float32)
             yp = np.zeros((H, W), dtype=np.float32)
@@ -2154,39 +2408,44 @@ def _damp_stored_offsets(
                 else:
                     dirty_cell = stencil_chg
             if dirty_cell.any():
-                for r_s, r_e, c_s, c_e in strips:
+                def _eval_strip(strip_idx: int, inner_parallel: bool) -> None:
+                    r_s, r_e, c_s, c_e = strips[strip_idx]
                     d_sub = dirty_cell[r_s:r_e, c_s:c_e]
-                    if not d_sub.any():
-                        continue
                     i0, i1 = int(r_starts[r_s]), int(r_ends[r_e - 1])
                     j0, j1 = int(c_starts[c_s]), int(c_ends[c_e - 1])
                     rm_s, cm_s = rm_all[i0:i1], cm_all[j0:j1]
-                    rows_s, cols_s = np.meshgrid(rm_s, cm_s, indexing="ij")
-                    lcr = (cr_all[i0:i1] - r_s)[:, None]
-                    lcc = (cc_all[j0:j1] - c_s)[None, :]
+                    lcr = cr_all[i0:i1] - r_s
+                    lcc = cc_all[j0:j1] - c_s
                     n_rs, n_cs = r_e - r_s, c_e - c_s
-                    dirty_px = d_sub[lcr, lcc]
-
-                    xo_s, yo_s, zo_s, ok_s_bic = _hermite_eval_from_derivs(orig_derivs, ok_orig, rows_s, cols_s)
-                    mx_s = cols_s * (float(max(W - 1, 0)) / float(max(W_orig - 1, 1)))
-                    my_s = rows_s * (float(max(H - 1, 0)) / float(max(H_orig - 1, 1)))
-                    val_s = cv2.remap(valid.astype(np.float32), mx_s, my_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) > 0.99
+                    const_fields = _strip_const_fields(strip_idx, rm_s, cm_s)
+                    # Only samples of dirty cells are evaluated. A fully dirty strip stays a product grid; otherwise
+                    # the dirty samples are gathered in row-major order into a (1, N) row, which preserves the exact
+                    # query set and order the 3D tile sampler sees.
+                    all_dirty = bool(d_sub.all())
+                    if all_dirty:
+                        pick = None
+                        rows_s = np.broadcast_to(rm_s[:, None], (rm_s.size, cm_s.size))
+                        cols_s = np.broadcast_to(cm_s[None, :], (rm_s.size, cm_s.size))
+                        lcid = np.broadcast_to(lcr[:, None] * n_cs + lcc[None, :], rows_s.shape)
+                        val_s, nx_s, ny_s, nz_s, slo_s, shi_s = const_fields
+                        xo_s, yo_s, zo_s, ok_s_bic = _hermite_eval_grid(orig_derivs, ok_orig, rm_s, cm_s)
+                        xm_s, ym_s, zm_s, _ = _hermite_eval_grid(rep_derivs, ok_orig, rm_s, cm_s)
+                    else:
+                        pick = np.nonzero(d_sub[lcr[:, None], lcc[None, :]])
+                        rows_s = rm_s[pick[0]][None, :]
+                        cols_s = cm_s[pick[1]][None, :]
+                        lcid = (lcr[pick[0]] * n_cs + lcc[pick[1]])[None, :]
+                        val_s, nx_s, ny_s, nz_s, slo_s, shi_s = (f[pick][None, :] for f in const_fields)
+                        xo_s, yo_s, zo_s, ok_s_bic = _hermite_eval_from_derivs(orig_derivs, ok_orig, rows_s, cols_s)
+                        xm_s, ym_s, zm_s, _ = _hermite_eval_from_derivs(rep_derivs, ok_orig, rows_s, cols_s)
                     in_scan_s = (
                         ok_s_bic
                         & (xo_s >= 0.0) & (xo_s <= x_max_l0)
                         & (yo_s >= 0.0) & (yo_s <= y_max_l0)
                         & (zo_s >= 0.0) & (zo_s <= z_max_l0)
                     )
-                    use_s = (in_scan_s if use_3d else (ok_s_bic & val_s)) & dirty_px
-                    nx_s = cv2.remap(nx_nat.astype(np.float32), mx_s, my_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                    ny_s = cv2.remap(ny_nat.astype(np.float32), mx_s, my_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                    nz_s = cv2.remap(nz_nat.astype(np.float32), mx_s, my_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                    nl_s = np.maximum(np.sqrt(nx_s * nx_s + ny_s * ny_s + nz_s * nz_s), 1e-6)
-                    nx_s, ny_s, nz_s = nx_s / nl_s, ny_s / nl_s, nz_s / nl_s
-                    slo_s = np.where(val_s, cv2.remap(safe_lobe_lo, mx_s, my_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE), 0.0).astype(np.float32)
-                    shi_s = np.where(val_s, cv2.remap(safe_lobe_hi, mx_s, my_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE), 0.0).astype(np.float32)
+                    use_s = in_scan_s if use_3d else (ok_s_bic & val_s)
 
-                    xm_s, ym_s, zm_s, _ = _hermite_eval_from_derivs(rep_derivs, ok_orig, rows_s, cols_s)
                     dz_eff_s = np.where(
                         use_s, ((xm_s - xo_s) * nx_s + (ym_s - yo_s) * ny_s + (zm_s - zo_s) * nz_s) / level_scale, 0.0
                     ).astype(np.float32)
@@ -2194,12 +2453,14 @@ def _damp_stored_offsets(
 
                     if use_3d:
                         b_raw_s, cov_raw_s = _sample_b_from_tile_cache(
-                            xo_s, yo_s, zo_s, use_s, level_scale, vol_shape, tile_cache, side=tile_cache.side, ray_m=ray_m
+                            xo_s, yo_s, zo_s, use_s, level_scale, vol_shape, tile_cache,
+                            side=tile_cache.side, ray_m=ray_m, parallel=inner_parallel,
                         )
                         slo_s = np.where(cov_raw_s, slo_s, 0.0).astype(np.float32)
                         shi_s = np.where(cov_raw_s, shi_s, 0.0).astype(np.float32)
                         b_rep_d, cov_rep_d = _sample_b_from_tile_cache(
-                            xm_s, ym_s, zm_s, use_s, level_scale, vol_shape, tile_cache, side=tile_cache.side, ray_m=ray_m
+                            xm_s, ym_s, zm_s, use_s, level_scale, vol_shape, tile_cache,
+                            side=tile_cache.side, ray_m=ray_m, parallel=inner_parallel,
                         )
                         b_rep_s = np.where(cov_rep_d, b_rep_d, np.where(~moved_s, b_raw_s, 0.0)).astype(np.float32)
                         bad_uncov_s = moved_s & (~cov_rep_d)
@@ -2207,13 +2468,13 @@ def _damp_stored_offsets(
                             xo_s, yo_s, zo_s, xm_s, ym_s, zm_s, np.abs(dz_eff_s),
                             use_s & (b_raw_s >= valley_thr),
                             valley_thr=valley_thr, max_off=max_off, level_scale=level_scale,
-                            vol_shape=vol_shape, tile_cache=tile_cache, ray_m=ray_m,
+                            vol_shape=vol_shape, tile_cache=tile_cache, ray_m=ray_m, parallel=inner_parallel,
                         )
                     else:
-                        bs_s = np.stack(
-                            [cv2.remap(b_stack[k].astype(np.float32), mx_s, my_s, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE) for k in range(D_bd)],
-                            axis=0,
-                        )
+                        mx_s, my_s = _strip_maps(rm_s, cm_s)
+                        bs_s = np.stack([_remap_lin(b_stack[k].astype(np.float32), mx_s, my_s) for k in range(D_bd)], axis=0)
+                        if pick is not None:
+                            bs_s = bs_s[:, pick[0], pick[1]][:, None, :]
                         b_raw_s = bs_s[max_off]
                         yy_s, xx_s = np.indices(rows_s.shape)
                         kf_s = np.clip(dz_eff_s + float(max_off), 0.0, float(D_bd - 1))
@@ -2238,7 +2499,6 @@ def _damp_stored_offsets(
                     hard_s = bad_oob_s | bad_uncov_s
 
                     n_c_strip = n_rs * n_cs
-                    lcid = np.broadcast_to(lcr * n_cs + lcc, rows_s.shape)
                     if is_first_sub:
                         cell_checked[r_s:r_e, c_s:c_e] = np.bincount(lcid[use_s], minlength=n_c_strip).reshape(n_rs, n_cs)
                         cell_on20[r_s:r_e, c_s:c_e] = np.bincount(lcid[use_s & (b_raw_s >= valley_thr)], minlength=n_c_strip).reshape(n_rs, n_cs)
@@ -2262,9 +2522,30 @@ def _damp_stored_offsets(
                             bad_lobe_s | bad_vcross_s | bad_oob_s | bad_uncov_s
                             | (bad_band_s & ((b_raw_s >= valley_thr + 0.05) | (b_rep_s < b_raw_s - 0.03) | (np.abs(dz_eff_s) >= 1.0)))
                         )
-                        _mark_phase1_vertices(bad_v, bad_s, bad_strong_s, rows_s, cols_s, cur_dz, it_phase1)
+                        with strip_state_lock:
+                            _mark_phase1_vertices(bad_v, bad_s, bad_strong_s, rows_s, cols_s, cur_dz, it_phase1)
                     elif hard_only:
-                        _mark_4x4_vertices(bad_v, hard_s, rows_s, cols_s)
+                        with strip_state_lock:
+                            _mark_4x4_vertices(bad_v, hard_s, rows_s, cols_s)
+
+                # Strips write disjoint cell slices and only ever set `bad_v` entries, so they are independent and
+                # their result does not depend on scheduling. Spilled (memmap) tiles stay on the sequential path
+                # because the open-memmap LRU may close a tile another strip is still reading.
+                dirty_strips = [i for i, (r_s, r_e, c_s, c_e) in enumerate(strips) if dirty_cell[r_s:r_e, c_s:c_e].any()]
+                strip_pool = (
+                    _damping_pool("damp_strip", _STRIP_WORKERS)
+                    if (
+                        len(dirty_strips) > 1
+                        and int(dirty_cell.sum()) * sub_r * sub_c >= _STRIP_PARALLEL_MIN_SAMPLES
+                        and not (use_3d and tile_cache.spilled_tiles > 0)
+                    )
+                    else None
+                )
+                if strip_pool is not None:
+                    _run_all(strip_pool, lambda i: _eval_strip(i, False), dirty_strips)
+                else:
+                    for i in dirty_strips:
+                        _eval_strip(i, True)
             sub_prev_dz[0] = cur_dz.copy()
 
         res_lobe_p = int(bad_lobe_p.sum())
@@ -2398,6 +2679,19 @@ def _publish_staged_directory(stage_dir: Path, dst_tdir: Path) -> None:
             shutil.rmtree(backup_parent, ignore_errors=True)
 
 
+def _assert_export_destination_safe(src_tdir: Path, dst_tdir: Path) -> None:
+    """Publishing replaces `dst_tdir` wholesale, so an input (or a symlink to it) at or below it would be deleted."""
+    as_given = (Path(os.path.abspath(src_tdir)), Path(os.path.abspath(dst_tdir)))
+    resolved = (Path(src_tdir).resolve(), Path(dst_tdir).resolve())
+    for src_p, dst_p in (as_given, resolved):
+        if src_p == dst_p:
+            raise ValueError("Refusing in-place overwrite: dst_tdir must be distinct from src_tdir.")
+        if dst_p in src_p.parents:
+            raise ValueError(
+                f"Refusing export: input mesh {src_p} lies inside the export destination {dst_p}, which is replaced on publish."
+            )
+
+
 def export_repaired_tifxyz(
     src_tdir: Path,
     dst_tdir: Path,
@@ -2415,8 +2709,7 @@ def export_repaired_tifxyz(
     """
     src_tdir = Path(src_tdir)
     dst_tdir = Path(dst_tdir)
-    if src_tdir.resolve() == dst_tdir.resolve():
-        raise ValueError("Refusing in-place overwrite: dst_tdir must be distinct from src_tdir.")
+    _assert_export_destination_safe(src_tdir, dst_tdir)
     step = int(uv_step)
     if step < 1:
         raise ValueError(f"uv_step must be >= 1, got {uv_step}")
@@ -2563,6 +2856,94 @@ def collect_sparse_tiles(
     return sorted(tiles_set)
 
 
+def _warn_if_native_grid_floored(
+    stored_shape: tuple[int, int],
+    native_shape: tuple[int, int],
+    *,
+    uv_step_floored: bool,
+    uv_step: int,
+    max_native_side: int,
+) -> None:
+    """The native grid never drops below the stored grid, so `--uv-step` / `--max-native-side` cannot shrink a dense mesh."""
+    (h_s, w_s), (h_n, w_n) = stored_shape, native_shape
+    ignored = []
+    if max_native_side > 0 and max(h_n, w_n) > max_native_side:
+        ignored.append(f"--max-native-side {max_native_side}")
+    if uv_step_floored:
+        ignored.append(f"--uv-step {uv_step}")
+    if not ignored:
+        return
+    print(
+        f"[AutoEnhancer] WARNING: {' and '.join(ignored)} cannot reduce the evaluation grid below the stored "
+        f"{h_s}x{w_s} mesh; evaluating at {h_n}x{w_n} native px (expect roughly {h_n * w_n * 1024 / 2**30:.1f} GiB RAM "
+        f"or more). Subsample or split the stored mesh to lower memory use.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _assign_pixels_to_tiles(
+    tiles: list[tuple[int, int, int]],
+    z_lvl64: np.ndarray,
+    y_lvl64: np.ndarray,
+    x_lvl64: np.ndarray,
+    in_vol: np.ndarray,
+    vol_shape: tuple[int, int, int],
+    *,
+    side: int,
+    ray_m: int,
+) -> list[tuple[int, int, int, np.ndarray, np.ndarray]]:
+    """Row-major native pixels owned by each tile's interior (tile minus `ray_m`, kept up to volume faces).
+
+    Pixels are bucketed once on a `side`-sized cell grid, so each tile tests only the pixels of the cells
+    its cube overlaps instead of the whole native image.
+    """
+    Z_vol, Y_vol, X_vol = vol_shape
+    z_max_lvl, y_max_lvl, x_max_lvl = float(Z_vol - 1), float(Y_vol - 1), float(X_vol - 1)
+    W = in_vol.shape[1]
+    pix = np.flatnonzero(in_vol)
+    zp, yp, xp = z_lvl64.ravel()[pix], y_lvl64.ravel()[pix], x_lvl64.ravel()[pix]
+    n_cy, n_cx = Y_vol // side + 1, X_vol // side + 1
+    cell = ((zp.astype(np.int64) // side) * n_cy + yp.astype(np.int64) // side) * n_cx + xp.astype(np.int64) // side
+    order = np.argsort(cell, kind="stable")
+    cell = cell[order]
+    pix = pix[order]
+    zp = zp[order]
+    yp = yp[order]
+    xp = xp[order]
+    del order
+
+    active_tiles: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
+    for z0, y0, x0 in tiles:
+        z1, y1, x1 = z0 + side, y0 + side, x0 + side
+        cx_lo, cx_hi = x0 // side, min((x1 - 1) // side, n_cx - 1)
+        spans = [
+            np.searchsorted(cell, [(cz * n_cy + cy) * n_cx + cx_lo, (cz * n_cy + cy) * n_cx + cx_hi + 1])
+            for cz in range(z0 // side, (z1 - 1) // side + 1)
+            for cy in range(y0 // side, (y1 - 1) // side + 1)
+        ]
+        cand = np.concatenate([np.arange(lo, hi) for lo, hi in spans])
+        if cand.size == 0:
+            continue
+        zc, yc, xc = zp[cand], yp[cand], xp[cand]
+        mz_lo = 0 if z0 == 0 else ray_m
+        my_lo = 0 if y0 == 0 else ray_m
+        mx_lo = 0 if x0 == 0 else ray_m
+        z_hi_ok = (zc <= z_max_lvl) if z1 >= Z_vol else (zc < float(z1 - ray_m))
+        y_hi_ok = (yc <= y_max_lvl) if y1 >= Y_vol else (yc < float(y1 - ray_m))
+        x_hi_ok = (xc <= x_max_lvl) if x1 >= X_vol else (xc < float(x1 - ray_m))
+        in_tile = (
+            (zc >= float(z0 + mz_lo)) & z_hi_ok
+            & (yc >= float(y0 + my_lo)) & y_hi_ok
+            & (xc >= float(x0 + mx_lo)) & x_hi_ok
+        )
+        if not in_tile.any():
+            continue
+        vi, ui = np.divmod(np.sort(pix[cand[in_tile]]), W)
+        active_tiles.append((z0, y0, x0, vi, ui))
+    return active_tiles
+
+
 def sparse_surface_atlas_eval(
     tdir: Path,
     zarr_url: str,
@@ -2577,7 +2958,7 @@ def sparse_surface_atlas_eval(
     uv_step: int = 1,
     target_vx_per_px: float = 1.0,
     max_native_side: int = 4096,
-    device: str = "cuda",
+    device: str | None = "cuda",
     tile_cache: _TileProbCache | None = None,
 ) -> dict:
     """Run sparse surface-intersecting 128^3 AtlasMiniH / AtlasMiniHPlus inference ONLY on touched tiles.
@@ -2635,6 +3016,7 @@ def sparse_surface_atlas_eval(
         x_orig, y_orig, z_orig, nx_orig, ny_orig, nz_orig, ok_orig,
         target_vx_per_px=max(target_vx_per_px, level_scale) * float(max(1, int(uv_step))),
         max_native_side=max_native_side,
+        uv_step=int(uv_step),
     )
     H, W = x.shape
     if x_orig.shape[0] >= 2 and x_orig.shape[1] >= 2:
@@ -2649,6 +3031,9 @@ def sparse_surface_atlas_eval(
         y = np.where(ok, yb, -1.0).astype(np.float32)
         z = np.where(ok, zb, -1.0).astype(np.float32)
 
+    device = "auto" if device is None else str(device).strip().lower()
+    if device == "auto":
+        device = "cuda"
     if device != "cpu" and device.startswith("cuda") and torch.cuda.is_available():
         dev = torch.device(device)
     elif device == "mps" and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
@@ -2696,25 +3081,9 @@ def sparse_surface_atlas_eval(
     w_sum = np.zeros((H, W), dtype=np.float32)
 
     t0 = time.time()
-    active_tiles: list[tuple[int, int, int, np.ndarray, np.ndarray]] = []
-    for z0, y0, x0 in tiles:
-        z1, y1, x1 = z0 + side, y0 + side, x0 + side
-        mz_lo = 0 if z0 == 0 else ray_m
-        my_lo = 0 if y0 == 0 else ray_m
-        mx_lo = 0 if x0 == 0 else ray_m
-        z_hi_ok = (z_lvl64 <= z_max_lvl) if z1 >= Z_vol else (z_lvl64 < float(z1 - ray_m))
-        y_hi_ok = (y_lvl64 <= y_max_lvl) if y1 >= Y_vol else (y_lvl64 < float(y1 - ray_m))
-        x_hi_ok = (x_lvl64 <= x_max_lvl) if x1 >= X_vol else (x_lvl64 < float(x1 - ray_m))
-        in_tile = (
-            in_vol
-            & (z_lvl64 >= float(z0 + mz_lo)) & z_hi_ok
-            & (y_lvl64 >= float(y0 + my_lo)) & y_hi_ok
-            & (x_lvl64 >= float(x0 + mx_lo)) & x_hi_ok
-        )
-        if not in_tile.any():
-            continue
-        vi, ui = np.where(in_tile)
-        active_tiles.append((z0, y0, x0, vi, ui))
+    active_tiles = _assign_pixels_to_tiles(
+        tiles, z_lvl64, y_lvl64, x_lvl64, in_vol, (Z_vol, Y_vol, X_vol), side=side, ray_m=ray_m
+    )
 
     eff_bs = 4 if dev.type == "cuda" else 1
     for bi in range(0, len(active_tiles), eff_bs):
@@ -2860,6 +3229,30 @@ def run_self_test() -> None:
     print("[AutoEnhancer --self-test] ALL CHECKS PASSED (uint8 guard + 2D FFT tilt + 1.0 vx/px upsample + H4 seam coverage)!")
 
 
+def _resolve_cli_device(requested: str | None) -> str:
+    """Default/`auto` falls back to CPU; an explicit device that is unavailable or unknown exits instead of silently running on CPU."""
+    name = "auto" if requested is None else requested.strip().lower()
+    if name in ("", "auto"):
+        if torch.cuda.is_available():
+            return "cuda"
+        print("[AutoEnhancer] CUDA not available; running on CPU (much slower).", file=sys.stderr, flush=True)
+        return "cpu"
+    if name == "cpu":
+        return name
+    is_cuda = name == "cuda" or (name.startswith("cuda:") and name[5:].isdigit())
+    if is_cuda and torch.cuda.is_available():
+        return name
+    if name == "mps" and hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return name
+    reason = (
+        f"--device {requested} was requested but {'CUDA' if is_cuda else 'MPS'} is not available"
+        if (is_cuda or name == "mps")
+        else f"unknown --device {requested!r} (expected auto, cpu, cuda, cuda:N or mps)"
+    )
+    print(f"[AutoEnhancer] ERROR: {reason}. Pass --device cpu (or omit --device) to run on CPU.", file=sys.stderr, flush=True)
+    sys.exit(2)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Auto-Surface-Enhancer & Same-Sheet Verification CLI (MIT)")
     ap.add_argument("tifxyz", nargs="?", type=Path, default=None, help="Input tifxyz folder (read-only; never modified)")
@@ -2897,7 +3290,12 @@ def main() -> None:
         default=0.10,
         help="Soft multiscale excess-slope diffusion threshold dz/dx (default 0.10 reduces 3D ink-slab shear; 0 disables)",
     )
-    ap.add_argument("--device", type=str, default="cuda", help="PyTorch device (default cuda)")
+    ap.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="PyTorch device: auto (default; cuda when available, else cpu), cpu, cuda, cuda:N or mps; an explicit device that is unavailable is an error",
+    )
     ap.add_argument("--check-only", action="store_true", help="Run PR #2686 scale guard only (fast offline check)")
     ap.add_argument("--self-test", action="store_true", help="Run offline unit tests and exit")
     args = ap.parse_args()
@@ -2934,6 +3332,22 @@ def main() -> None:
         return
 
     out_dir = args.out_dir or (args.tifxyz.parent / f"{args.tifxyz.name}_verified")
+    if args.fix:
+        if not scale_res["pr2686_pass"]:
+            print(json.dumps({"tifxyz": str(args.tifxyz), "scale_guard": scale_res}, indent=2))
+            print(
+                "[AutoEnhancer] ERROR: --fix cannot export because the meta.json scale guard failed (see scale_guard above); "
+                "fix or add meta.json, or rerun without --fix for a verification-only report.",
+                file=sys.stderr,
+                flush=True,
+            )
+            sys.exit(2)
+        try:
+            _assert_export_destination_safe(args.tifxyz, out_dir / "repaired_tifxyz")
+        except ValueError as exc:
+            print(f"[AutoEnhancer] ERROR: {exc} Choose a different --out-dir.", file=sys.stderr, flush=True)
+            sys.exit(2)
+    device = _resolve_cli_device(args.device)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with _TileProbCache(ram_limit=256, side=128, spill_parent=(args.cache_dir or out_dir)) as tile_cache:
@@ -2947,7 +3361,7 @@ def main() -> None:
             max_off=args.max_off,
             uv_step=args.uv_step,
             max_native_side=args.max_native_side,
-            device=args.device,
+            device=device,
             tile_cache=tile_cache,
         )
         if tile_cache.spilled_tiles > 0:
